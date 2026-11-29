@@ -597,7 +597,7 @@ html.light
   box-shadow: none !important;
 }
 
-/* 4. Segmented Tab Switchers (Dashboard, Scanner, Riwayat — khusus track segmen langsung `> button`, tidak menyentuh kartu `.bg-slate-900/60`) */
+/* 4. Segmented Tab Switchers (Dashboard, Scanner, Riwayat: khusus track segmen langsung `> button`, tidak menyentuh kartu `.bg-slate-900/60`) */
 html[data-theme="light"]
 div:is(.p-0\.5, .p-1, .p-1\.5):is(
   .bg-slate-950,
@@ -1562,7 +1562,24 @@ html[data-theme="light"] .text-indigo-300,
 html.light .text-indigo-300,
 html[data-theme="light"] .text-indigo-400,
 html.light .text-indigo-400 {
-  color: #4338ca !important;
+  color: #3730a3 !important;
+}
+/* Badge & kartu bernuansa indigo pekat (mis. BPJS Perusahaan) agar terbaca di tema terang */
+html[data-theme="light"] .bg-indigo-950\/60,
+html.light .bg-indigo-950\/60,
+html[data-theme="light"] .bg-indigo-950\/50,
+html.light .bg-indigo-950\/50,
+html[data-theme="light"] .bg-indigo-950\/40,
+html.light .bg-indigo-950\/40 {
+  background-color: #e0e7ff !important;
+}
+html[data-theme="light"] .border-indigo-800\/60,
+html.light .border-indigo-800\/60,
+html[data-theme="light"] .border-indigo-800\/50,
+html.light .border-indigo-800\/50,
+html[data-theme="light"] .border-indigo-700\/50,
+html.light .border-indigo-700\/50 {
+  border-color: #c7d2fe !important;
 }
 html[data-theme="light"] .text-violet-200,
 html.light .text-violet-200,

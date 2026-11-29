@@ -17,6 +17,7 @@ import { Modal } from "@/components/ui/Modal";
 import { PageHeader } from "@/components/ui/PageHeader";
 import { TabBar } from "@/components/ui/TabBar";
 import { canAccessArea, hasPermission } from "@/lib/auth/access";
+import { canApprovePayrollRun } from "@/lib/constants/payroll";
 import { useAuth } from "@/lib/context/AuthContext";
 import {
   getPayrollRunDetail,
@@ -105,10 +106,20 @@ export default function RunDetailClient() {
 
   const handleExecuteTransition = async () => {
     if (!targetStatus) return;
+    if (targetStatus === "REJECTED" && statusNotes.trim() === "") {
+      setFeedback({
+        type: "error",
+        message: "Alasan penolakan wajib diisi saat menolak batch payroll.",
+      });
+      return;
+    }
     const lanjut = await konfirmasiData([
       { label: "Batch", nilai: runId },
       { label: "Status baru", nilai: targetStatus },
-      { label: "Catatan", nilai: statusNotes },
+      {
+        label: targetStatus === "REJECTED" ? "Alasan penolakan" : "Catatan",
+        nilai: statusNotes.trim(),
+      },
     ]);
     if (!lanjut) return;
     setTransitioning(true);
@@ -117,7 +128,7 @@ export default function RunDetailClient() {
       await transitionPayrollStatus(
         runId,
         targetStatus,
-        statusNotes,
+        statusNotes.trim(),
         akunBayar,
       );
       setTransitionModalOpen(false);
@@ -151,8 +162,11 @@ export default function RunDetailClient() {
     hasPermission(user, "payroll.run.create") && currentStatus === "DRAFT";
   const canReview =
     hasPermission(user, "payroll.run.review") && currentStatus === "SUBMITTED";
-  const canApprove =
+  const hasApprovePermission =
     hasPermission(user, "payroll.run.approve") && currentStatus === "REVIEWED";
+  const fourEyesAllowed = canApprovePayrollRun(run?.created_by, user?.username);
+  const canApprove = hasApprovePermission && fourEyesAllowed;
+  const blockedByFourEyes = hasApprovePermission && !fourEyesAllowed;
   const canDisburse =
     hasPermission(user, "payroll.run.disburse") && currentStatus === "APPROVED";
   // Tolak menuntut `payroll.run.review` di KEDUA backend (Rust
@@ -171,7 +185,7 @@ export default function RunDetailClient() {
   );
 
   return (
-    <AppShell contentClassName="mx-auto w-full max-w-7xl space-y-6 px-4 py-6 sm:px-6 md:py-8 lg:px-8">
+    <AppShell contentClassName="w-full space-y-6 px-4 py-6 sm:px-6 md:py-8 lg:px-8">
       <div className="space-y-6">
         <PageHeader
           eyebrow="Batch Payroll"
@@ -257,43 +271,54 @@ export default function RunDetailClient() {
 
         {/* Ringkasan Metadata Batch */}
         {run && (
-          <div className="grid grid-cols-1 md:grid-cols-4 gap-4 p-5 bg-slate-900 border border-slate-800 rounded-xl">
-            <div>
-              <div className="text-xs text-slate-500 uppercase font-semibold">
-                Status Persetujuan
+          <>
+            <div className="grid grid-cols-1 md:grid-cols-4 gap-4 p-5 bg-slate-900 border border-slate-800 rounded-xl">
+              <div>
+                <div className="text-xs text-slate-500 uppercase font-semibold">
+                  Status Persetujuan
+                </div>
+                <div className="mt-2">
+                  <RunStatusBadge status={run.status} />
+                </div>
               </div>
-              <div className="mt-2">
-                <RunStatusBadge status={run.status} />
+              <div>
+                <div className="text-xs text-slate-500 uppercase font-semibold">
+                  Total Pengeluaran Kotor
+                </div>
+                <div className="text-xl font-bold font-mono text-slate-200 mt-1">
+                  {IDR.format(run.total_gross_payout)}
+                </div>
+              </div>
+              <div>
+                <div className="text-xs text-slate-500 uppercase font-semibold">
+                  Total Bersih Ditransfer
+                </div>
+                <div className="text-xl font-bold font-mono text-emerald-400 mt-1">
+                  {IDR.format(run.total_net_payout)}
+                </div>
+              </div>
+              <div>
+                <div className="text-xs text-slate-500 uppercase font-semibold">
+                  Pembuat Batch
+                </div>
+                <div className="text-sm font-semibold text-slate-300 mt-1">
+                  {run.created_by}
+                </div>
+                <div className="text-xs text-slate-500">
+                  {new Date(run.created_at).toLocaleString("id-ID")}
+                </div>
               </div>
             </div>
-            <div>
-              <div className="text-xs text-slate-500 uppercase font-semibold">
-                Total Pengeluaran Kotor
+            {blockedByFourEyes ? (
+              <div className="rounded-xl border border-amber-500/35 bg-amber-500/10 px-4 py-3 text-xs text-amber-200 leading-relaxed">
+                <strong>Kontrol empat mata aktif:</strong> Anda adalah pembuat
+                batch ini (<code>{run.created_by}</code>), sehingga tombol{" "}
+                <strong>Setujui (Approve)</strong> disembunyikan. Minta operator
+                lain yang memiliki izin persetujuan payroll untuk menyetujui
+                batch ini.
               </div>
-              <div className="text-xl font-bold font-mono text-slate-200 mt-1">
-                {IDR.format(run.total_gross_payout)}
-              </div>
-            </div>
-            <div>
-              <div className="text-xs text-slate-500 uppercase font-semibold">
-                Total Bersih Ditransfer
-              </div>
-              <div className="text-xl font-bold font-mono text-emerald-400 mt-1">
-                {IDR.format(run.total_net_payout)}
-              </div>
-            </div>
-            <div>
-              <div className="text-xs text-slate-500 uppercase font-semibold">
-                Pembuat Batch
-              </div>
-              <div className="text-sm font-semibold text-slate-300 mt-1">
-                {run.created_by}
-              </div>
-              <div className="text-xs text-slate-500">
-                {new Date(run.created_at).toLocaleString("id-ID")}
-              </div>
-            </div>
-          </div>
+            ) : null}
+          </>
         )}
 
         <TabBar
@@ -465,11 +490,20 @@ export default function RunDetailClient() {
               ) : null}
               <div>
                 <label className="block text-xs font-semibold text-slate-400 uppercase mb-1">
-                  <span>Catatan / Justifikasi (Opsional):</span>
+                  <span>
+                    {targetStatus === "REJECTED"
+                      ? "Alasan Penolakan (Wajib):"
+                      : "Catatan / Justifikasi (Opsional):"}
+                  </span>
                   <textarea
                     value={statusNotes}
                     onChange={(e) => setStatusNotes(e.target.value)}
-                    placeholder="Tambahkan catatan persetujuan atau alasan penolakan..."
+                    placeholder={
+                      targetStatus === "REJECTED"
+                        ? "Wajib jelaskan alasan penolakan (akan dikirim ke notifikasi Telegram)..."
+                        : "Tambahkan catatan persetujuan atau keterangan tambahan..."
+                    }
+                    required={targetStatus === "REJECTED"}
                     rows={3}
                     className="w-full mt-1 px-3 py-2 text-sm bg-slate-800 border border-slate-700 rounded-lg text-slate-200 focus:outline-none focus:border-sky-500 font-normal"
                   />
@@ -486,8 +520,11 @@ export default function RunDetailClient() {
                 <button
                   type="button"
                   onClick={handleExecuteTransition}
-                  disabled={transitioning}
-                  className="px-4 py-2 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-sm font-semibold disabled:opacity-50"
+                  disabled={
+                    transitioning ||
+                    (targetStatus === "REJECTED" && statusNotes.trim() === "")
+                  }
+                  className="px-4 py-2 rounded-lg bg-sky-600 hover:bg-sky-500 text-on-accent text-sm font-semibold disabled:opacity-50"
                 >
                   {transitioning ? "Menyimpan..." : "Konfirmasi Ubah Status"}
                 </button>

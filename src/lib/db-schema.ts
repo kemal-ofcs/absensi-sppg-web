@@ -2,7 +2,7 @@ import type { Client } from "@libsql/client";
 import { BRANDING } from "@/lib/constants/branding";
 import { runDatabaseMigrations } from "./db-migrations";
 
-export const CURRENT_SCHEMA_VERSION = 47;
+export const CURRENT_SCHEMA_VERSION = 48;
 export const REQUIRED_TABLE_COUNT = 107;
 
 export async function isDatabaseSchemaReady(client: Client) {
@@ -84,7 +84,8 @@ export async function initDatabaseSchema(client: Client) {
         id_divisi TEXT,
         id_jabatan TEXT,
         id_atasan TEXT,
-        id_keluar TEXT
+        id_keluar TEXT,
+        created_at TEXT
       );
     `);
 

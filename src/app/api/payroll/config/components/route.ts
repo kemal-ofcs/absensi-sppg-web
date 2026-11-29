@@ -30,12 +30,15 @@ const componentDraftSchema = z
     applies_to: z.string().trim().min(1).max(128).default("ALL"),
     is_active: z.union([z.literal(0), z.literal(1)]).default(1),
     dasar_bpjs: z.union([z.literal(0), z.literal(1)]).default(0),
+    basis_persen: z.enum(["BASIC", "GROSS"]).default("BASIC"),
     created_at: z.string().optional(),
   })
   .strict()
   .transform((draft) => ({
     ...draft,
     dasar_bpjs: draft.category === "ALLOWANCE" ? draft.dasar_bpjs : 0,
+    basis_persen:
+      draft.calc_type === "PERCENTAGE" ? draft.basis_persen : "BASIC",
   }));
 
 export async function POST(request: NextRequest) {
@@ -75,8 +78,8 @@ export async function PUT(request: NextRequest) {
     await client.execute({
       sql: `
         INSERT INTO payroll_components (
-          id, name, category, calc_type, default_value, applies_to, is_active, dasar_bpjs
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+          id, name, category, calc_type, default_value, applies_to, is_active, dasar_bpjs, basis_persen
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           name = excluded.name,
           category = excluded.category,
@@ -84,7 +87,8 @@ export async function PUT(request: NextRequest) {
           default_value = excluded.default_value,
           applies_to = excluded.applies_to,
           is_active = excluded.is_active,
-          dasar_bpjs = excluded.dasar_bpjs;
+          dasar_bpjs = excluded.dasar_bpjs,
+          basis_persen = excluded.basis_persen;
       `,
       args: [
         compId,
@@ -95,6 +99,7 @@ export async function PUT(request: NextRequest) {
         draft.applies_to,
         draft.is_active,
         draft.dasar_bpjs,
+        draft.basis_persen,
       ],
     });
 

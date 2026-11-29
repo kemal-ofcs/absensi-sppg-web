@@ -6,6 +6,76 @@ interface EmployeeDraft {
   id_unik: string;
   kode_karyawan: string;
   nama: string;
+  tanggal_daftar?: string;
+  tanggal_mulai_aktif?: string;
+  tanggal_selesai_aktif?: string;
+}
+
+export function isValidCalendarDate(value: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const parsed = new Date(`${value}T00:00:00Z`);
+  return (
+    !Number.isNaN(parsed.getTime()) &&
+    parsed.toISOString().slice(0, 10) === value
+  );
+}
+
+/**
+ * Validasi urutan tanggal karyawan: `tanggal_daftar <= tanggal_mulai_aktif <= tanggal_selesai_aktif`.
+ * Cerminan `periksa_urutan_tanggal_karyawan` di `operational.rs`.
+ */
+export function validateEmployeeDates(dates: {
+  tanggal_daftar?: string;
+  tanggal_mulai_aktif?: string;
+  tanggal_selesai_aktif?: string;
+}): Record<string, string> {
+  const errors: Record<string, string> = {};
+  const daftar = (dates.tanggal_daftar ?? "").trim();
+  const mulai = (dates.tanggal_mulai_aktif ?? "").trim();
+  const selesai = (dates.tanggal_selesai_aktif ?? "").trim();
+
+  if (daftar && !isValidCalendarDate(daftar)) {
+    errors.tanggal_daftar =
+      "Tanggal Masuk harus berformat tanggal YYYY-MM-DD yang valid.";
+  }
+  if (mulai && !isValidCalendarDate(mulai)) {
+    errors.tanggal_mulai_aktif =
+      "Tanggal Mulai Aktif harus berformat tanggal YYYY-MM-DD yang valid.";
+  }
+  if (selesai && !isValidCalendarDate(selesai)) {
+    errors.tanggal_selesai_aktif =
+      "Tanggal Selesai Aktif harus berformat tanggal YYYY-MM-DD yang valid.";
+  }
+  if (
+    daftar &&
+    mulai &&
+    !errors.tanggal_daftar &&
+    !errors.tanggal_mulai_aktif &&
+    daftar > mulai
+  ) {
+    errors.tanggal_mulai_aktif =
+      "Tanggal Masuk tidak boleh lebih besar dari Tanggal Mulai Aktif.";
+  }
+  if (
+    mulai &&
+    selesai &&
+    !errors.tanggal_mulai_aktif &&
+    !errors.tanggal_selesai_aktif &&
+    mulai > selesai
+  ) {
+    errors.tanggal_selesai_aktif =
+      "Tanggal Mulai Aktif tidak boleh lebih besar dari Tanggal Selesai Aktif.";
+  } else if (
+    daftar &&
+    selesai &&
+    !errors.tanggal_daftar &&
+    !errors.tanggal_selesai_aktif &&
+    daftar > selesai
+  ) {
+    errors.tanggal_selesai_aktif =
+      "Tanggal Masuk tidak boleh lebih besar dari Tanggal Selesai Aktif.";
+  }
+  return errors;
 }
 
 interface ShiftDraft {
@@ -83,6 +153,8 @@ export function validateEmployeeDraft(data: EmployeeDraft) {
   if (!Number.isInteger(data.id_shift) || data.id_shift < 1) {
     errors.id_shift = "Pilih shift kerja yang valid.";
   }
+
+  Object.assign(errors, validateEmployeeDates(data));
 
   return errors;
 }

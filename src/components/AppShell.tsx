@@ -20,7 +20,10 @@ interface AppShellProps {
   contentClassName?: string;
 }
 
-export function AppShell({ children, contentClassName = "" }: AppShellProps) {
+export function AppShell({
+  children,
+  contentClassName = "w-full space-y-6 px-4 py-6 sm:px-6 md:py-8 lg:px-8",
+}: AppShellProps) {
   const { user } = useAuth();
   const [sidebarPinned, setSidebarPinned] = useState(true);
 

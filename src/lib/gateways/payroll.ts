@@ -1,13 +1,31 @@
 "use client";
 
 import { requestWebApi } from "@/lib/client/api-client";
-import type { SalaryType } from "@/lib/constants/payroll";
+import type { BasisPersen, SalaryType } from "@/lib/constants/payroll";
 import { requestSyncNow, syncNow } from "@/lib/gateways/sync-status";
+import { drainTelegramGateway } from "@/lib/gateways/telegram";
 import { isDesktopRuntime, isMobileRuntime } from "@/lib/runtime/app-runtime";
 import { invokeDesktop } from "@/lib/runtime/desktop-commands";
 
 function kickDesktopSync() {
   requestSyncNow();
+}
+
+/**
+ * Best-effort memicu antrean & pengiriman Telegram segera setelah batch dibuat
+ * atau statusnya berubah, tanpa menghalangi respons UI bila sedang offline.
+ */
+function triggerPayrollTelegramNotify() {
+  void (async () => {
+    try {
+      if (isDesktopRuntime()) {
+        await syncNow();
+      }
+      await drainTelegramGateway();
+    } catch {
+      // Offline / gagal sementara: siklus AutoTelegramRunner akan menyusul.
+    }
+  })();
 }
 
 export interface SalaryConfigRow {
@@ -44,6 +62,43 @@ export interface PayrollComponentRow {
   is_active: number;
   /** 1 = tunjangan tetap, ikut dasar BPJS (v45). Hanya ALLOWANCE. */
   dasar_bpjs: number;
+  /** Dasar hitung komponen persentase: `BASIC` (gaji pokok) | `GROSS` (bruto). */
+  basis_persen?: BasisPersen;
+}
+
+export interface HolidayWorkEntry {
+  tanggal: string;
+  jam: number;
+  alasan: string;
+}
+
+export interface PayrollComponentBreakdownItem {
+  id: string;
+  name: string;
+  category: string;
+  calc_type: string;
+  basis_persen?: BasisPersen;
+  base_amount?: number;
+  rate: number;
+  nominal: number;
+}
+
+export interface BulkSalaryConfigInput {
+  salary_type: SalaryType;
+  rate_per_hour: number;
+  daily_rate: number;
+  ptkp_status: string;
+  effective_date: string;
+  jenis_personil?: string | null;
+  divisi?: string | null;
+  id_cabang?: string | null;
+  overwrite_existing: boolean;
+}
+
+export interface BulkSalaryConfigResult {
+  total_applied: number;
+  total_skipped: number;
+  total_candidates: number;
 }
 
 export interface TaxRuleRow {
@@ -107,6 +162,13 @@ export interface PayrollRecapRow {
   lembur_dipotong_menit?: number;
   /** Reimbursement mode `gaji` (HRIS v39), sudah termasuk gaji bersih. */
   est_reimburse?: number;
+  est_kasbon?: number;
+  est_workday_overtime_salary?: number;
+  est_holiday_salary?: number;
+  total_hari_kerja?: number;
+  total_hari_libur?: number;
+  holiday_dates?: HolidayWorkEntry[];
+  components_breakdown?: PayrollComponentBreakdownItem[];
 }
 
 export interface PayrollRunRow {
@@ -234,6 +296,29 @@ export async function bulkApplyFlatDaily(input: {
     },
   );
   return response.jumlah;
+}
+
+/**
+ * Menerapkan rate gaji (`HOURLY` atau `FLAT_DAILY`) secara massal berdasarkan
+ * cakupan karyawan aktif. Default `overwrite_existing = false` hanya mengisi
+ * karyawan yang belum punya konfigurasi gaji.
+ */
+export async function saveSalaryConfigsBulk(
+  input: BulkSalaryConfigInput,
+): Promise<BulkSalaryConfigResult> {
+  if (isDesktopRuntime()) {
+    const result = await invokeDesktop<BulkSalaryConfigResult>(
+      "desktop_save_salary_configs_bulk",
+      { input },
+    );
+    kickDesktopSync();
+    return result;
+  }
+  return requestWebApi<BulkSalaryConfigResult>(
+    "/api/payroll/config/salary/bulk",
+    "POST",
+    input,
+  );
 }
 
 export async function deleteSalaryConfig(id: string): Promise<boolean> {
@@ -536,6 +621,7 @@ export async function createPayrollRun(
       },
     );
     kickDesktopSync();
+    triggerPayrollTelegramNotify();
     return result;
   }
   const response = await requestWebApi<{ data: PayrollRunRow }>(
@@ -547,6 +633,7 @@ export async function createPayrollRun(
       periodEnd,
     },
   );
+  triggerPayrollTelegramNotify();
   return response.data;
 }
 
@@ -600,6 +687,7 @@ export async function transitionPayrollStatus(
       },
     );
     kickDesktopSync();
+    triggerPayrollTelegramNotify();
     return result;
   }
   const response = await requestWebApi<{ data: PayrollRunRow }>(
@@ -612,6 +700,7 @@ export async function transitionPayrollStatus(
       idAkunBayar,
     },
   );
+  triggerPayrollTelegramNotify();
   return response.data;
 }
 
@@ -655,6 +744,12 @@ export interface MobileSlipDetail {
   salary_type?: SalaryType;
   daily_rate?: number;
   days_present?: number;
+  workday_overtime_salary?: number;
+  holiday_salary?: number;
+  total_hari_kerja?: number;
+  total_hari_libur?: number;
+  holiday_dates?: HolidayWorkEntry[];
+  components_breakdown?: PayrollComponentBreakdownItem[];
 }
 
 export async function getEmployeePayrollEstimate(
@@ -722,10 +817,19 @@ export async function getEmployeePayrollEstimate(
     salary_type: row.salary_type,
     daily_rate: row.daily_rate,
     days_present: row.days_present,
+    workday_overtime_salary: row.est_workday_overtime_salary,
+    holiday_salary: row.est_holiday_salary,
+    total_hari_kerja: row.total_hari_kerja,
+    total_hari_libur: row.total_hari_libur,
+    holiday_dates: row.holiday_dates ?? [],
+    components_breakdown: row.components_breakdown ?? [],
     breakdown_snapshot: JSON.stringify({
       salary_type: row.salary_type,
       daily_rate: row.daily_rate,
       days_present: row.days_present,
+      total_hari_kerja: row.total_hari_kerja ?? 0,
+      total_hari_libur: row.total_hari_libur ?? 0,
+      holiday_dates: row.holiday_dates ?? [],
       rate_per_hour: row.rate_per_hour,
       regular_hours: row.total_regular_hours,
       overtime_hours: row.total_overtime_hours,
@@ -734,6 +838,9 @@ export async function getEmployeePayrollEstimate(
       holiday_overtime_index: row.total_holiday_overtime_index,
       basic_salary: row.est_basic_salary,
       overtime_salary: row.est_overtime_salary,
+      workday_overtime_salary: row.est_workday_overtime_salary ?? 0,
+      holiday_salary: row.est_holiday_salary ?? 0,
+      components: row.components_breakdown ?? [],
     }),
     created_at: new Date().toISOString(),
   };

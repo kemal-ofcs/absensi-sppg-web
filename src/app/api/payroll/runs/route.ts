@@ -1,5 +1,7 @@
 import type { NextRequest } from "next/server";
 import { z } from "zod";
+import { AuthorizationError } from "@/lib/auth/permission-assertion";
+import { canApprovePayrollRun } from "@/lib/constants/payroll";
 import type { PermissionKey } from "@/lib/rbac/catalog";
 import { requireWebPermission } from "@/lib/server/auth/authorize";
 import {
@@ -279,17 +281,34 @@ export async function PATCH(request: NextRequest) {
     const tx = await client.transaction("write");
     try {
       const currentResult = await tx.execute({
-        sql: "SELECT status FROM payroll_runs WHERE id = ? LIMIT 1;",
+        sql: "SELECT status, created_by FROM payroll_runs WHERE id = ? LIMIT 1;",
         args: [runId],
       });
       if (currentResult.rows.length === 0) {
         throw new ApiRequestError("Batch payroll tidak ditemukan.", 404);
       }
       const currentStatus = String(currentResult.rows[0]?.status || "");
+      const createdBy = String(currentResult.rows[0]?.created_by || "");
       if (!canTransitionPayrollStatus(currentStatus, target)) {
         throw new ApiRequestError(
           `Tidak dapat mengubah status dari ${currentStatus} ke ${target}.`,
           409,
+        );
+      }
+      if (
+        target === "APPROVED" &&
+        !canApprovePayrollRun(createdBy, actor.username)
+      ) {
+        throw new AuthorizationError(
+          "Kontrol empat mata: pembuat batch tidak dapat menyetujui batch buatannya sendiri. Minta operator lain yang berwenang untuk menyetujui.",
+          403,
+        );
+      }
+      const trimmedNotes = (body.notes ?? "").trim();
+      if (target === "REJECTED" && trimmedNotes === "") {
+        throw new ApiRequestError(
+          "Alasan penolakan wajib diisi saat menolak batch payroll.",
+          400,
         );
       }
       if (target === "PAID") {
@@ -313,7 +332,7 @@ export async function PATCH(request: NextRequest) {
           currentStatus,
           target,
           actor.username,
-          body.notes || "",
+          trimmedNotes,
           now,
         ],
       });

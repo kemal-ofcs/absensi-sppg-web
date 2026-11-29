@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 
 use super::{
     hr_keluar, hris,
-    config::DesktopState, face_match, models::CommandError, scanner, storage, sync,
+    config::DesktopState, face_match, models::CommandError, scanner, storage, sync, time_policy,
 };
 
 fn text<'a>(value: &'a Value, key: &str) -> &'a str {
@@ -57,17 +57,29 @@ pub fn list_employees(state: &DesktopState, filter: &Value) -> Result<Value, Com
         m.token_absensi, m.qr_code,
         m.id_cabang, m.id_divisi, m.id_jabatan, m.id_atasan,
         EXISTS (SELECT 1 FROM hr_kontrak k WHERE k.id_karyawan = m.id_unik AND k.jenis <> 'Pembatalan'),
-        m.id_keluar
+        m.id_keluar,
+        m.created_at
       FROM master_data m
       LEFT JOIN tbl_shift s ON m.id_shift = s.id_shift
       LEFT JOIN id_card c ON m.id_unik = c.id_unik
-      ORDER BY m.nama ASC;
+      ORDER BY COALESCE(
+        NULLIF(m.created_at, ''),
+        CASE
+          WHEN m.tanggal_daftar IS NOT NULL AND m.tanggal_daftar <> ''
+          THEN m.tanggal_daftar || ' 00:00:00'
+          ELSE ''
+        END
+      ) DESC, m.nama ASC;
       "#,
         )
         .map_err(|_| CommandError::internal())?;
     let search = text(filter, "search").to_lowercase();
     let division = text(filter, "divisi");
     let status = text(filter, "status_aktif");
+    let branch_id = text(filter, "id_cabang");
+    let personnel_type = text(filter, "jenis_personil");
+    let shift_id = integer(filter, "id_shift", 0);
+    let backup_status = text(filter, "status_backup");
     let rows = statement
         .query_map([], |row| {
             Ok(json!({
@@ -101,6 +113,7 @@ pub fn list_employees(state: &DesktopState, filter: &Value) -> Result<Value, Com
                 "punya_kontrak": row.get::<_, bool>(26)?,
                 // Keluar berlaku (v40): hanya aktif lagi lewat pembatalan di HRIS.
                 "id_keluar": row.get::<_, Option<String>>(27)?,
+                "created_at": row.get::<_, Option<String>>(28)?,
             }))
         })
         .map_err(|_| CommandError::internal())?;
@@ -113,11 +126,66 @@ pub fn list_employees(state: &DesktopState, filter: &Value) -> Result<Value, Com
                 .any(|key| text(&row, key).to_lowercase().contains(&search));
         let matches_division = division.is_empty() || text(&row, "divisi") == division;
         let matches_status = status.is_empty() || text(&row, "status_aktif") == status;
-        if matches_search && matches_division && matches_status {
+        let matches_branch = branch_id.is_empty() || text(&row, "id_cabang") == branch_id;
+        let matches_type = personnel_type.is_empty()
+            || text(&row, "jenis_personil").eq_ignore_ascii_case(personnel_type);
+        let matches_shift = shift_id <= 0 || integer(&row, "id_shift", 0) == shift_id;
+        let matches_backup = backup_status.is_empty() || text(&row, "status_backup") == backup_status;
+        if matches_search
+            && matches_division
+            && matches_status
+            && matches_branch
+            && matches_type
+            && matches_shift
+            && matches_backup
+        {
             result.push(row);
         }
     }
     Ok(Value::Array(result))
+}
+
+/// Validasi urutan tanggal karyawan: `tanggal_daftar <= tanggal_mulai_aktif <= tanggal_selesai_aktif`.
+/// Cerminan `validateEmployeeDates` di `validations/stabilization.ts`.
+pub fn periksa_urutan_tanggal_karyawan(
+    tanggal_daftar: &str,
+    tanggal_mulai_aktif: &str,
+    tanggal_selesai_aktif: &str,
+) -> Result<(), CommandError> {
+    let daftar = tanggal_daftar.trim();
+    let mulai = tanggal_mulai_aktif.trim();
+    let selesai = tanggal_selesai_aktif.trim();
+    for (label, value) in [
+        ("Tanggal Masuk", daftar),
+        ("Tanggal Mulai Aktif", mulai),
+        ("Tanggal Selesai Aktif", selesai),
+    ] {
+        if !value.is_empty() && !time_policy::is_calendar_date(value) {
+            return Err(CommandError::new(
+                "OPERATIONAL_VALIDATION_FAILED",
+                format!("{label} harus berformat tanggal YYYY-MM-DD yang valid."),
+            ));
+        }
+    }
+    if !daftar.is_empty() && !mulai.is_empty() && daftar > mulai {
+        return Err(CommandError::new(
+            "OPERATIONAL_VALIDATION_FAILED",
+            "Tanggal Masuk tidak boleh lebih besar dari Tanggal Mulai Aktif.",
+        ));
+    }
+    if !mulai.is_empty() && !selesai.is_empty() && mulai > selesai {
+        return Err(CommandError::new(
+            "OPERATIONAL_VALIDATION_FAILED",
+            "Tanggal Mulai Aktif tidak boleh lebih besar dari Tanggal Selesai Aktif.",
+        ));
+    }
+    if !daftar.is_empty() && !selesai.is_empty() && daftar > selesai {
+        return Err(CommandError::new(
+            "OPERATIONAL_VALIDATION_FAILED",
+            "Tanggal Masuk tidak boleh lebih besar dari Tanggal Selesai Aktif.",
+        ));
+    }
+    Ok(())
 }
 
 /// Kelengkapan dasar draft karyawan baru, sebelum apa pun ditulis.
@@ -132,6 +200,11 @@ pub fn periksa_draft_karyawan(draft: &Value) -> Result<(), CommandError> {
             "Data karyawan belum lengkap atau tidak valid.",
         ));
     }
+    periksa_urutan_tanggal_karyawan(
+        text(draft, "tanggal_daftar"),
+        text(draft, "tanggal_mulai_aktif"),
+        text(draft, "tanggal_selesai_aktif"),
+    )?;
     Ok(())
 }
 
@@ -160,14 +233,32 @@ pub fn create_employee_tx(transaction: &Transaction<'_>, client_id: &str, draft:
     let event_id = sync::new_event_id(client_id, "employee", "create");
     let token = token_from_event(&event_id);
     let qr_code = format!("{id}|{token}");
-    let today = text(draft, "tanggal_daftar");
-    let today = if today.is_empty() {
-        transaction
+    let raw_daftar = text(draft, "tanggal_daftar");
+    let raw_mulai = text(draft, "tanggal_mulai_aktif");
+    let raw_selesai = text(draft, "tanggal_selesai_aktif");
+    periksa_urutan_tanggal_karyawan(raw_daftar, raw_mulai, raw_selesai)?;
+    let today = if raw_daftar.is_empty() {
+        let now_date: String = transaction
             .query_row("SELECT date('now', 'localtime');", [], |row| row.get(0))
-            .map_err(|_| CommandError::internal())?
+            .map_err(|_| CommandError::internal())?;
+        if !raw_mulai.is_empty() && raw_mulai < now_date.as_str() {
+            raw_mulai.to_owned()
+        } else {
+            now_date
+        }
     } else {
-        today.to_owned()
+        raw_daftar.to_owned()
     };
+    let start_date = if raw_mulai.is_empty() {
+        today.as_str()
+    } else {
+        raw_mulai
+    };
+    let end_date = raw_selesai;
+    periksa_urutan_tanggal_karyawan(&today, start_date, end_date)?;
+    let created_at_iso: String = transaction
+        .query_row("SELECT datetime('now');", [], |row| row.get(0))
+        .map_err(|_| CommandError::internal())?;
     // Divisi/jabatan/cabang/atasan dipetakan ke master HRIS (v36).
     let org = hris::org_dari_draft(transaction, "", draft)?;
     let division = org.divisi.as_str();
@@ -178,9 +269,12 @@ pub fn create_employee_tx(transaction: &Transaction<'_>, client_id: &str, draft:
 
     let mut payload = draft.as_object().cloned().unwrap_or_else(Map::new);
     payload.insert("id_unik".into(), Value::String(id.to_string()));
+    payload.insert("tanggal_daftar".into(), Value::String(today.clone()));
+    payload.insert("tanggal_mulai_aktif".into(), Value::String(start_date.to_string()));
     payload.insert("token_absensi".into(), Value::String(token.clone()));
     payload.insert("qr_code".into(), Value::String(qr_code.clone()));
     payload.insert("status_qr".into(), Value::String("Generated".into()));
+    payload.insert("created_at".into(), Value::String(created_at_iso.clone()));
     let mut payload = Value::Object(payload);
     hris::isi_payload_org(&mut payload, draft, &org);
 
@@ -191,8 +285,8 @@ pub fn create_employee_tx(transaction: &Transaction<'_>, client_id: &str, draft:
         id_unik, kode_karyawan, nama, divisi, jabatan_status, no_hp, lp,
         id_shift, status_aktif, tanggal_daftar, catatan, token_absensi, qr_code,
         status_qr, jenis_personil, tanggal_mulai_aktif, tanggal_selesai_aktif,
-        status_backup
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Generated', ?, ?, ?, 'NORMAL');
+        status_backup, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Generated', ?, ?, ?, 'NORMAL', ?);
       "#,
             params![
                 id,
@@ -217,12 +311,9 @@ pub fn create_employee_tx(transaction: &Transaction<'_>, client_id: &str, draft:
                 } else {
                     text(draft, "jenis_personil")
                 },
-                if text(draft, "tanggal_mulai_aktif").is_empty() {
-                    today.as_str()
-                } else {
-                    text(draft, "tanggal_mulai_aktif")
-                },
-                text(draft, "tanggal_selesai_aktif"),
+                start_date,
+                end_date,
+                created_at_iso,
             ],
         )
         .map_err(|error| {
@@ -321,23 +412,44 @@ pub fn import_employees(state: &DesktopState, drafts: &[Value]) -> Result<Value,
         let token = token_from_event(&event_id);
         let qr_code = format!("{id}|{token}");
 
-        let reg_date = text(draft, "tanggal_daftar");
-        let reg_date = if reg_date.is_empty() {
-            &today
+        let raw_reg = text(draft, "tanggal_daftar");
+        let raw_start = text(draft, "tanggal_mulai_aktif");
+        let end_date = text(draft, "tanggal_selesai_aktif");
+        if let Err(error) = periksa_urutan_tanggal_karyawan(raw_reg, raw_start, end_date) {
+            dilewati += 1;
+            galat.push(format!("{code}: {}", error.message));
+            continue;
+        }
+        let reg_date = if raw_reg.is_empty() {
+            if !raw_start.is_empty() && raw_start < today.as_str() {
+                raw_start
+            } else {
+                &today
+            }
         } else {
-            reg_date
+            raw_reg
         };
 
-        let start_date = text(draft, "tanggal_mulai_aktif");
-        let start_date = if start_date.is_empty() {
+        let start_date = if raw_start.is_empty() {
             reg_date
         } else {
-            start_date
+            raw_start
         };
+        if let Err(error) = periksa_urutan_tanggal_karyawan(reg_date, start_date, end_date) {
+            dilewati += 1;
+            galat.push(format!("{code}: {}", error.message));
+            continue;
+        }
+        let created_at_iso: String = transaction
+            .query_row("SELECT datetime('now');", [], |row| row.get(0))
+            .map_err(|_| CommandError::internal())?;
 
         let mut payload = draft.as_object().cloned().unwrap_or_else(Map::new);
+        payload.insert("tanggal_daftar".into(), Value::String(reg_date.to_string()));
+        payload.insert("tanggal_mulai_aktif".into(), Value::String(start_date.to_string()));
         payload.insert("token_absensi".into(), Value::String(token.clone()));
         payload.insert("qr_code".into(), Value::String(qr_code.clone()));
+        payload.insert("created_at".into(), Value::String(created_at_iso.clone()));
         let mut payload = Value::Object(payload);
         hris::isi_payload_org(&mut payload, draft, &org);
 
@@ -347,8 +459,8 @@ pub fn import_employees(state: &DesktopState, drafts: &[Value]) -> Result<Value,
                 id_unik, kode_karyawan, nama, divisi, jabatan_status, no_hp, lp,
                 id_shift, status_aktif, tanggal_daftar, catatan, token_absensi, qr_code,
                 status_qr, jenis_personil, tanggal_mulai_aktif, tanggal_selesai_aktif,
-                status_backup
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Generated', ?, ?, ?, 'NORMAL');
+                status_backup, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Generated', ?, ?, ?, 'NORMAL', ?);
             "#,
             params![
                 id,
@@ -384,7 +496,8 @@ pub fn import_employees(state: &DesktopState, drafts: &[Value]) -> Result<Value,
                     text(draft, "jenis_personil")
                 },
                 start_date,
-                text(draft, "tanggal_selesai_aktif"),
+                end_date,
+                created_at_iso,
             ],
         );
 
@@ -476,6 +589,22 @@ pub fn update_employee(
     // Edit Karyawan. Kosong berarti "jangan ubah" supaya klien lama yang belum
     // mengirim field ini tidak menghapus tanggal yang sudah tersimpan.
     let tanggal_daftar = text(draft, "tanggal_daftar");
+    let effective_tanggal_daftar = if tanggal_daftar.is_empty() {
+        transaction
+            .query_row(
+                "SELECT COALESCE(tanggal_daftar, '') FROM master_data WHERE id_unik = ?;",
+                params![id],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap_or_default()
+    } else {
+        tanggal_daftar.to_string()
+    };
+    periksa_urutan_tanggal_karyawan(
+        &effective_tanggal_daftar,
+        tanggal_mulai_aktif,
+        tanggal_selesai_aktif,
+    )?;
 
     transaction
         .execute(
@@ -4633,5 +4762,49 @@ mod tests_generate_alfa_hari_libur {
         // Dijalankan ulang: tidak menggandakan Alfa.
         generate_alfa_harian(&state, Some("2026-10-17 23:45:00".to_string())).expect("alfa ulang");
         assert_eq!(alfa_pada(&conn, "2026-10-17").len(), 2);
+    }
+
+    /// Validasi urutan tanggal karyawan (v48) dan urutan bawaan terbaru di atas.
+    /// Kembar `stabilization.test.ts`.
+    #[test]
+    fn urutan_tanggal_karyawan_dan_urut_terbaru_di_atas() {
+        assert!(periksa_urutan_tanggal_karyawan("2024-02-29", "2024-02-29", "2024-02-29").is_ok());
+        assert!(periksa_urutan_tanggal_karyawan("2026-01-01", "2026-01-10", "2026-12-31").is_ok());
+        assert!(periksa_urutan_tanggal_karyawan("2026-05-10", "2026-05-01", "").is_err());
+        assert!(periksa_urutan_tanggal_karyawan("2026-01-01", "2026-06-01", "2026-05-31").is_err());
+        assert!(periksa_urutan_tanggal_karyawan("2026-06-01", "", "2026-05-01").is_err());
+        assert!(periksa_urutan_tanggal_karyawan("2026-02-30", "", "").is_err());
+
+        let (_dir, state) = fixture();
+        let conn = storage::database(&state.data_dir).expect("db");
+        conn.execute_batch(
+            r#"
+            INSERT INTO tbl_shift (id_shift, kode_shift, nama_shift, jam_masuk, jam_pulang,
+              jam_kerja_normal_menit, istirahat_menit, batas_pulang_menit,
+              buffer_shift_malam_menit, offset_generate_alfa)
+            VALUES (1, 1, 'Pagi', '07:00', '15:00', 480, 60, 240, 120, 180);
+            INSERT INTO master_data (id_unik, kode_karyawan, nama, divisi, id_shift, status_aktif,
+              tanggal_daftar, jenis_personil, id_cabang, created_at)
+            VALUES ('EMP-LAMA', 'K001', 'Andi Lama', 'Operasional', 1, 'Aktif',
+                      '2026-01-01', 'Tetap', 'CAB-A', '2026-01-01 08:00:00'),
+                   ('EMP-BARU', 'K002', 'Budi Baru', 'Operasional', 1, 'Aktif',
+                      '2026-02-01', 'Magang', 'CAB-B', '2026-02-01 09:00:00');
+            "#,
+        )
+        .expect("seed");
+
+        let semua = list_employees(&state, &json!({})).expect("list");
+        let daftar = semua.as_array().expect("array");
+        assert_eq!(daftar.len(), 2);
+        assert_eq!(daftar[0]["id_unik"], "EMP-BARU");
+        assert_eq!(daftar[1]["id_unik"], "EMP-LAMA");
+
+        let cabang_b = list_employees(&state, &json!({ "id_cabang": "CAB-B" })).expect("cabang");
+        assert_eq!(cabang_b.as_array().unwrap().len(), 1);
+        assert_eq!(cabang_b[0]["id_unik"], "EMP-BARU");
+
+        let magang = list_employees(&state, &json!({ "jenis_personil": "Magang" })).expect("jenis");
+        assert_eq!(magang.as_array().unwrap().len(), 1);
+        assert_eq!(magang[0]["id_unik"], "EMP-BARU");
     }
 }

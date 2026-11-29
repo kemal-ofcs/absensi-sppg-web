@@ -304,31 +304,51 @@ describe("kejadian keuangan", () => {
 });
 
 describe("kejadian pimpinan", () => {
-  test("status gaji ke grup Pimpinan: hanya angka agregat, SUBMITTED tidak dikirim", async () => {
+  test("status gaji ke grup Pimpinan: semua status termasuk DRAFT, SUBMITTED, REJECTED hanya angka agregat", async () => {
     await aktifkan({ "kirim:gaji_status": "1" });
     await client.batch(
       [
         `INSERT INTO payroll_runs (id, idempotency_key, period_start, period_end, status,
            total_gross_payout, total_net_payout, total_employees, created_by)
-         VALUES ('run1', 'k-run1', '2026-10-01', '2026-10-31', 'REVIEWED', 200000000, 187400000, 42, 'staf');`,
+         VALUES ('run1', 'k-run1', '2026-10-01', '2026-10-31', 'REJECTED', 200000000, 187400000, 42, 'staf');`,
         `INSERT INTO payroll_items (id, payroll_run_id, id_karyawan, nama_karyawan, divisi, total_regular_hours,
            total_overtime_hours, total_overtime_index, rate_per_hour, basic_salary, overtime_salary,
            gross_salary, net_salary, breakdown_snapshot)
          VALUES ('it1', 'run1', 'kar-1', 'Siti Rahma', 'Guru', 160, 0, 0, 25000, 4000000, 0, 4000000, 3800000, '{}');`,
         `INSERT INTO payroll_audit_logs (id, payroll_run_id, action, old_status, new_status, performed_by, notes, created_at)
-         VALUES ('a1', 'run1', 'TRANSITION_STATUS', 'DRAFT', 'SUBMITTED', 'staf', '', strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-3 minutes')),
-                ('a2', 'run1', 'TRANSITION_STATUS', 'SUBMITTED', 'REVIEWED', 'bendahara', '', strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-2 minutes')),
+         VALUES ('a1', 'run1', 'CREATE_RUN', NULL, 'DRAFT', 'staf', 'Batch payroll dibuat.', strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-4 minutes')),
+                ('a2', 'run1', 'TRANSITION_STATUS', 'DRAFT', 'SUBMITTED', 'staf', 'Siap dicek', strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-3 minutes')),
+                ('a3', 'run1', 'TRANSITION_STATUS', 'SUBMITTED', 'REVIEWED', 'bendahara', '', strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-2 minutes')),
+                ('a4', 'run1', 'TRANSITION_STATUS', 'REVIEWED', 'REJECTED', 'direktur', 'Lembur belum valid', strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-1 minutes')),
                 ('a0', 'run1', 'TRANSITION_STATUS', 'DRAFT', 'REVIEWED', 'bendahara', '', strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-2 hours'));`,
       ],
       "write",
     );
     const hasil = await drainTelegram(client, "uji", { jedaMs: 0 });
-    expect(hasil.terkirim).toBe(1);
-    expect(kiriman[0]?.body).toMatchObject({
-      chat_id: "-333",
-      text: "💼 Proses gaji 01/10/2026–31/10/2026 menunggu persetujuan\n42 pegawai · total bersih Rp187.400.000\nOleh: bendahara",
-    });
-    expect(String(kiriman[0]?.body.text)).not.toContain("Siti");
+    expect(hasil.terkirim).toBe(4);
+    expect(
+      kiriman.map((k) => ({ chat_id: k.body.chat_id, text: k.body.text })),
+    ).toEqual([
+      {
+        chat_id: "-333",
+        text: "💼 Proses gaji 01/10/2026–31/10/2026 dibuat (draft)\n42 pegawai · total bersih Rp187.400.000\nOleh: staf",
+      },
+      {
+        chat_id: "-333",
+        text: "💼 Proses gaji 01/10/2026–31/10/2026 diajukan untuk review\n42 pegawai · total bersih Rp187.400.000\nOleh: staf\nCatatan: Siap dicek",
+      },
+      {
+        chat_id: "-333",
+        text: "💼 Proses gaji 01/10/2026–31/10/2026 menunggu persetujuan\n42 pegawai · total bersih Rp187.400.000\nOleh: bendahara",
+      },
+      {
+        chat_id: "-333",
+        text: "💼 Proses gaji 01/10/2026–31/10/2026 ditolak\n42 pegawai · total bersih Rp187.400.000\nOleh: direktur\nAlasan: Lembur belum valid",
+      },
+    ]);
+    for (const k of kiriman) {
+      expect(String(k.body.text)).not.toContain("Siti");
+    }
   });
 
   test("buku dibuka kembali: satu pesan ke Keuangan dan satu ke Pimpinan", async () => {

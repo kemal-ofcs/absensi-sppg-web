@@ -74,6 +74,21 @@ describe("rekap gaji dan libur mingguan shift", () => {
     expect(baris?.total_holiday_hours).toBe(9);
     // Jenjang HARI_LIBUR bawaan: 8 jam x2, jam ke-9 x3.
     expect(baris?.total_holiday_overtime_index).toBe(19);
+    expect(baris?.total_hari_kerja).toBe(1);
+    expect(baris?.total_hari_libur).toBe(1);
+    expect(baris?.est_workday_overtime_salary).toBe(15000);
+    expect(baris?.est_holiday_salary).toBe(190000);
+    expect(
+      (baris?.est_workday_overtime_salary ?? 0) +
+        (baris?.est_holiday_salary ?? 0),
+    ).toBe(baris?.est_overtime_salary);
+    expect(baris?.holiday_dates).toEqual([
+      {
+        tanggal: "2026-10-17",
+        jam: 9,
+        alasan: "Di luar hari kerja shift",
+      },
+    ]);
   });
 
   test("tanpa jenjang HARI_LIBUR aktif dibayar seperti hari biasa", async () => {

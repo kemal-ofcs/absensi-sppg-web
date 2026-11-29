@@ -310,6 +310,13 @@ export function VirtualPayrollTable({
                     : selectedRow.total_hadir}{" "}
                   Hari
                 </span>
+                {selectedRow.salary_type !== "FLAT_DAILY" &&
+                (selectedRow.total_hari_libur ?? 0) > 0 ? (
+                  <span className="block text-[10px] text-slate-400 mt-0.5">
+                    {selectedRow.total_hari_kerja ?? 0} kerja ·{" "}
+                    {selectedRow.total_hari_libur ?? 0} libur
+                  </span>
+                ) : null}
               </div>
               <div>
                 <span className="text-[10px] text-slate-400 block">
@@ -337,6 +344,37 @@ export function VirtualPayrollTable({
               </div>
             </div>
 
+            {selectedRow.salary_type !== "FLAT_DAILY" &&
+            (selectedRow.holiday_dates?.length ?? 0) > 0 ? (
+              <div className="rounded-xl border border-amber-500/25 bg-amber-500/10 p-3 text-xs space-y-1.5">
+                <div className="font-semibold text-amber-200">
+                  Kehadiran di Hari Libur / Di Luar Hari Kerja Shift (
+                  {selectedRow.holiday_dates?.length} tanggal)
+                </div>
+                <p className="text-[11px] text-slate-300">
+                  Sesuai PP 35/2021, seluruh jam kerja pada tanggal berikut
+                  masuk ke pos <strong>Upah Kerja Hari Libur</strong>, bukan
+                  Gaji Pokok Reguler:
+                </p>
+                <ul className="space-y-1 pt-0.5">
+                  {selectedRow.holiday_dates?.map((entry) => (
+                    <li
+                      key={entry.tanggal}
+                      className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-200 border-t border-white/5 pt-1"
+                    >
+                      <span className="font-mono font-semibold">
+                        {entry.tanggal}
+                      </span>
+                      <span className="text-amber-200">{entry.alasan}</span>
+                      <span className="font-mono text-slate-300">
+                        {entry.jam.toFixed(2)} jam
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ) : null}
+
             {/* Bagian I: Penghasilan */}
             <div className="space-y-1.5">
               <div className="font-bold text-sky-400 uppercase tracking-wider text-[11px] pb-1 border-b border-sky-500/20">
@@ -346,13 +384,38 @@ export function VirtualPayrollTable({
                 <span className="text-slate-300">
                   {selectedRow.salary_type === "FLAT_DAILY"
                     ? `Upah Harian (${selectedRow.days_present} hari × ${IDR.format(selectedRow.daily_rate)})`
-                    : "Gaji Pokok (Reguler)"}
+                    : `Gaji Pokok (Reguler · ${selectedRow.total_regular_hours.toFixed(2)} jam)`}
                 </span>
                 <span className="font-mono font-medium text-white">
                   {IDR.format(selectedRow.est_basic_salary)}
                 </span>
               </div>
-              {selectedRow.salary_type === "FLAT_DAILY" ? null : (
+              {selectedRow.salary_type === "FLAT_DAILY" ? null : selectedRow.est_workday_overtime_salary !==
+                  undefined || selectedRow.est_holiday_salary !== undefined ? (
+                <>
+                  <div className="flex justify-between py-1 border-b border-white/5">
+                    <span className="text-slate-300">
+                      Upah Lembur Hari Kerja (Indeks{" "}
+                      {selectedRow.total_overtime_index.toFixed(2)})
+                    </span>
+                    <span className="font-mono font-medium text-amber-300">
+                      {IDR.format(selectedRow.est_workday_overtime_salary ?? 0)}
+                    </span>
+                  </div>
+                  {(selectedRow.est_holiday_salary ?? 0) > 0 ||
+                  selectedRow.total_holiday_hours > 0 ? (
+                    <div className="flex justify-between py-1 border-b border-white/5">
+                      <span className="text-slate-300">
+                        Upah Kerja Hari Libur — PP 35/2021 (Indeks{" "}
+                        {selectedRow.total_holiday_overtime_index.toFixed(2)})
+                      </span>
+                      <span className="font-mono font-medium text-amber-300">
+                        {IDR.format(selectedRow.est_holiday_salary ?? 0)}
+                      </span>
+                    </div>
+                  ) : null}
+                </>
+              ) : (
                 <div className="flex justify-between py-1 border-b border-white/5">
                   <span className="text-slate-300">
                     Upah Lembur (Indeks Hari Kerja{" "}
@@ -364,14 +427,47 @@ export function VirtualPayrollTable({
                   </span>
                 </div>
               )}
-              {selectedRow.est_total_allowance > 0 && (
-                <div className="flex justify-between py-1 border-b border-white/5">
-                  <span className="text-slate-300">Tunjangan Tambahan</span>
-                  <span className="font-mono font-medium text-emerald-300">
-                    {IDR.format(selectedRow.est_total_allowance)}
-                  </span>
-                </div>
-              )}
+              {(() => {
+                const allowances = (
+                  selectedRow.components_breakdown ?? []
+                ).filter((c) => c.category === "ALLOWANCE");
+                if (allowances.length > 0) {
+                  return allowances.map((comp) => (
+                    <div
+                      key={comp.id}
+                      className="flex items-start justify-between gap-2 py-1 border-b border-white/5"
+                    >
+                      <div className="text-slate-300">
+                        <div>
+                          {comp.name}
+                          {comp.calc_type === "PERCENTAGE"
+                            ? ` (${comp.rate}% ${comp.basis_persen === "GROSS" ? "Bruto" : "Gaji Pokok"})`
+                            : ""}
+                        </div>
+                        {comp.calc_type === "PERCENTAGE" &&
+                        comp.nominal === 0 &&
+                        comp.basis_persen !== "GROSS" ? (
+                          <div className="text-[11px] text-amber-300">
+                            Dasar Gaji Pokok Rp 0 — ubah dasar ke Total Bruto di
+                            Konfigurasi bila ingin ikut upah hari libur.
+                          </div>
+                        ) : null}
+                      </div>
+                      <span className="font-mono font-medium text-emerald-300 shrink-0">
+                        {IDR.format(comp.nominal)}
+                      </span>
+                    </div>
+                  ));
+                }
+                return selectedRow.est_total_allowance > 0 ? (
+                  <div className="flex justify-between py-1 border-b border-white/5">
+                    <span className="text-slate-300">Tunjangan Tambahan</span>
+                    <span className="font-mono font-medium text-emerald-300">
+                      {IDR.format(selectedRow.est_total_allowance)}
+                    </span>
+                  </div>
+                ) : null;
+              })()}
               <div className="flex justify-between py-1.5 font-bold text-slate-100 bg-white/[0.03] px-2 rounded-lg">
                 <span>Total Penghasilan Kotor</span>
                 <span className="font-mono text-sky-300">
@@ -393,24 +489,71 @@ export function VirtualPayrollTable({
                   </span>
                 </div>
               )}
-              {selectedRow.est_pph21 > 0 && (
+              {selectedRow.est_pph21 !== 0 && (
                 <div className="flex justify-between py-1 border-b border-white/5">
                   <span className="text-slate-300">
-                    Pajak PPh 21 (TER {selectedRow.ptkp_status})
+                    Pajak PPh 21 ({selectedRow.ptkp_status})
                   </span>
                   <span className="font-mono text-rose-400">
                     {IDR.format(selectedRow.est_pph21)}
                   </span>
                 </div>
               )}
-              {selectedRow.est_total_deduction > 0 && (
-                <div className="flex justify-between py-1 border-b border-white/5">
-                  <span className="text-slate-300">Potongan Tambahan</span>
-                  <span className="font-mono text-rose-400">
-                    {IDR.format(selectedRow.est_total_deduction)}
-                  </span>
-                </div>
-              )}
+              {(() => {
+                const deductions = (
+                  selectedRow.components_breakdown ?? []
+                ).filter((c) => c.category === "DEDUCTION");
+                const kasbonAmt = selectedRow.est_kasbon ?? 0;
+                if (deductions.length > 0 || kasbonAmt > 0) {
+                  return (
+                    <>
+                      {deductions.map((comp) => (
+                        <div
+                          key={comp.id}
+                          className="flex items-start justify-between gap-2 py-1 border-b border-white/5"
+                        >
+                          <div className="text-slate-300">
+                            <div>
+                              {comp.name}
+                              {comp.calc_type === "PERCENTAGE"
+                                ? ` (${comp.rate}% ${comp.basis_persen === "GROSS" ? "Bruto" : "Gaji Pokok"})`
+                                : ""}
+                            </div>
+                            {comp.calc_type === "PERCENTAGE" &&
+                            comp.nominal === 0 &&
+                            comp.basis_persen !== "GROSS" ? (
+                              <div className="text-[11px] text-amber-300">
+                                Dasar Gaji Pokok Rp 0 — ubah dasar ke Total
+                                Bruto di Konfigurasi bila ingin ikut upah hari
+                                libur.
+                              </div>
+                            ) : null}
+                          </div>
+                          <span className="font-mono text-rose-400 shrink-0">
+                            {IDR.format(comp.nominal)}
+                          </span>
+                        </div>
+                      ))}
+                      {kasbonAmt > 0 ? (
+                        <div className="flex justify-between py-1 border-b border-white/5">
+                          <span className="text-slate-300">Cicilan Kasbon</span>
+                          <span className="font-mono text-rose-400">
+                            {IDR.format(kasbonAmt)}
+                          </span>
+                        </div>
+                      ) : null}
+                    </>
+                  );
+                }
+                return selectedRow.est_total_deduction > 0 ? (
+                  <div className="flex justify-between py-1 border-b border-white/5">
+                    <span className="text-slate-300">Potongan Tambahan</span>
+                    <span className="font-mono text-rose-400">
+                      {IDR.format(selectedRow.est_total_deduction)}
+                    </span>
+                  </div>
+                ) : null;
+              })()}
               <div className="flex justify-between py-1.5 font-bold text-slate-100 bg-white/[0.03] px-2 rounded-lg">
                 <span>Total Seluruh Potongan</span>
                 <span className="font-mono text-rose-400">
@@ -421,6 +564,14 @@ export function VirtualPayrollTable({
                   )}
                 </span>
               </div>
+              {(selectedRow.est_reimburse ?? 0) > 0 ? (
+                <div className="flex justify-between py-1 px-2 text-emerald-300">
+                  <span>Reimbursement (dibayar bersama gaji)</span>
+                  <span className="font-mono font-semibold">
+                    +{IDR.format(selectedRow.est_reimburse ?? 0)}
+                  </span>
+                </div>
+              ) : null}
             </div>
 
             {/* Bagian III: Take Home Pay */}

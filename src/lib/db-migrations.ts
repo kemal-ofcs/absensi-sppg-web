@@ -85,6 +85,7 @@ const PAYROLL_TRANSFER_MIGRATION_VERSION = 44;
 const PAYROLL_TAX_PERIOD_MIGRATION_VERSION = 45;
 const ACCOUNT_DELETE_MIGRATION_VERSION = 46;
 const KINERJA_REIMBURSE_MIGRATION_VERSION = 47;
+const PAYROLL_BASIS_AND_EMPLOYEE_CREATED_MIGRATION_VERSION = 48;
 
 /**
  * v16 — aturan jam scan baru: Jam Kerja Normal = (Jam Pulang − Jam Masuk) −
@@ -821,7 +822,8 @@ export async function runDatabaseMigrations(client: Client) {
       applies_to TEXT NOT NULL DEFAULT 'ALL',
       is_active INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
       created_at TEXT NOT NULL DEFAULT (datetime('now')),
-      dasar_bpjs INTEGER NOT NULL DEFAULT 0 CHECK (dasar_bpjs IN (0, 1))
+      dasar_bpjs INTEGER NOT NULL DEFAULT 0 CHECK (dasar_bpjs IN (0, 1)),
+      basis_persen TEXT NOT NULL DEFAULT 'BASIC' CHECK (basis_persen IN ('BASIC', 'GROSS'))
     );
   `);
 
@@ -2864,6 +2866,22 @@ export async function runDatabaseMigrations(client: Client) {
     sql: `INSERT OR IGNORE INTO schema_migration (version, name, applied_at)
           VALUES (?, 'kinerja-periode-reimburse-jurnal', ?);`,
     args: [KINERJA_REIMBURSE_MIGRATION_VERSION, now],
+  });
+
+  // v48: dasar persentase komponen gaji (`BASIC` | `GROSS`) & stempel waktu
+  // pembuatan karyawan agar daftar default urut terbaru di atas.
+  if (!(await hasColumn(client, "payroll_components", "basis_persen"))) {
+    await client.execute(
+      "ALTER TABLE payroll_components ADD COLUMN basis_persen TEXT NOT NULL DEFAULT 'BASIC' CHECK (basis_persen IN ('BASIC', 'GROSS'));",
+    );
+  }
+  if (!(await hasColumn(client, "master_data", "created_at"))) {
+    await client.execute("ALTER TABLE master_data ADD COLUMN created_at TEXT;");
+  }
+  await client.execute({
+    sql: `INSERT OR IGNORE INTO schema_migration (version, name, applied_at)
+          VALUES (?, 'payroll-basis-employee-created', ?);`,
+    args: [PAYROLL_BASIS_AND_EMPLOYEE_CREATED_MIGRATION_VERSION, now],
   });
 
   await client.execute(

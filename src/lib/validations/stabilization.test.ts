@@ -6,7 +6,9 @@ import { parseQrToken } from "@/lib/validations/scanner";
 import {
   createEmployeeIdentifiers,
   firstValidationMessage,
+  isValidCalendarDate,
   isValidTime,
+  validateEmployeeDates,
   validateEmployeeDraft,
   validateShiftDraft,
 } from "./stabilization";
@@ -52,6 +54,52 @@ describe("employee stabilization", () => {
 
     expect(Object.keys(errors)).toHaveLength(5);
     expect(firstValidationMessage(errors)).toBe("ID unik wajib diisi.");
+  });
+
+  // Vektor kembar `urutan_tanggal_karyawan_dan_urut_terbaru_di_atas` di `operational.rs`.
+  test("memvalidasi kalender dan urutan tanggal daftar <= mulai aktif <= selesai aktif", () => {
+    expect(isValidCalendarDate("2024-02-29")).toBe(true);
+    expect(isValidCalendarDate("2026-02-30")).toBe(false);
+    expect(isValidCalendarDate("2026-13-01")).toBe(false);
+
+    expect(
+      validateEmployeeDates({
+        tanggal_daftar: "2026-01-01",
+        tanggal_mulai_aktif: "2026-01-01",
+        tanggal_selesai_aktif: "2026-01-01",
+      }),
+    ).toEqual({});
+    expect(
+      validateEmployeeDates({
+        tanggal_daftar: "2026-01-01",
+        tanggal_mulai_aktif: "2026-01-10",
+        tanggal_selesai_aktif: "2026-12-31",
+      }),
+    ).toEqual({});
+
+    const tmtSebelumDaftar = validateEmployeeDates({
+      tanggal_daftar: "2026-05-10",
+      tanggal_mulai_aktif: "2026-05-01",
+    });
+    expect(tmtSebelumDaftar.tanggal_mulai_aktif).toBeDefined();
+
+    const selesaiSebelumMulai = validateEmployeeDates({
+      tanggal_daftar: "2026-01-01",
+      tanggal_mulai_aktif: "2026-06-01",
+      tanggal_selesai_aktif: "2026-05-31",
+    });
+    expect(selesaiSebelumMulai.tanggal_selesai_aktif).toBeDefined();
+
+    const selesaiSebelumDaftar = validateEmployeeDates({
+      tanggal_daftar: "2026-06-01",
+      tanggal_selesai_aktif: "2026-05-01",
+    });
+    expect(selesaiSebelumDaftar.tanggal_selesai_aktif).toBeDefined();
+
+    const tanggalTidakValid = validateEmployeeDates({
+      tanggal_daftar: "2026-02-30",
+    });
+    expect(tanggalTidakValid.tanggal_daftar).toBeDefined();
   });
 });
 

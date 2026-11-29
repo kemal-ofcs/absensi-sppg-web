@@ -220,3 +220,157 @@ test("jam hari libur tanpa jenjang dibayar seperti hari biasa", async () => {
   expect(applyHolidayFallback(480, 60, 540, 480, false)).toEqual([960, 120, 0]);
   expect(applyHolidayFallback(0, 0, 0, 0, false)).toEqual([0, 0, 0]);
 });
+
+// Vektor kembar `komponen_persentase_basis_basic_vs_gross_tiga_tahap` di `payroll/engine.rs`.
+describe("komponen persentase BASIS BASIC vs GROSS dan pisah lembur/libur", () => {
+  test("hitung 3 tahap: BASIC saat basic=0 tetap 0, GROSS mencakup libur + tunjangan", async () => {
+    const { calculateEmployeePay } = await import("./payroll-calculator");
+    const holidayTiers = [
+      {
+        id: "hl-1",
+        rule_type: "HARI_LIBUR",
+        tier_order: 1,
+        hour_start: 0,
+        hour_end: 8,
+        multiplier: 2,
+        is_active: 1,
+      },
+    ];
+    const components = [
+      {
+        ...komponen("allow-basic", "ALLOWANCE", 10, "ALL"),
+        calc_type: "PERCENTAGE",
+        basis_persen: "BASIC",
+      },
+      {
+        ...komponen("ded-basic", "DEDUCTION", 5, "ALL"),
+        calc_type: "PERCENTAGE",
+        basis_persen: "BASIC",
+      },
+      {
+        ...komponen("allow-gross", "ALLOWANCE", 10, "ALL"),
+        calc_type: "PERCENTAGE",
+        basis_persen: "GROSS",
+      },
+      {
+        ...komponen("ded-gross", "DEDUCTION", 5, "ALL"),
+        calc_type: "PERCENTAGE",
+        basis_persen: "GROSS",
+      },
+    ];
+    // 8 jam kerja di hari libur, tarif 10.000/jam, index x2 = 160.000; regular 0 => basic 0.
+    const pay = calculateEmployeePay(
+      {
+        idKaryawan: "K001",
+        salaryType: "HOURLY",
+        ratePerHour: 10000,
+        dailyRate: 0,
+        daysPresent: 1,
+        regularMinutes: 0,
+        overtimeMinutes: 0,
+        holidayMinutes: 480,
+        pajak: await konteks(),
+      },
+      {
+        overtimeTiers: [],
+        holidayTiers,
+        components,
+        taxRules: [],
+        bpjsRules: [],
+      },
+    );
+
+    expect(pay.basic).toBe(0);
+    expect(pay.workdayOvertime).toBe(0);
+    expect(pay.holidaySalary).toBe(160000);
+    expect(pay.overtime).toBe(160000);
+    // Tahap 2: allow-basic = 0, allow-gross = 10% * 160.000 = 16.000 => gross = 176.000.
+    expect(pay.allowance).toBe(16000);
+    expect(pay.gross).toBe(176000);
+    // Tahap 3: ded-basic = 0, ded-gross = 5% * 176.000 = 8.800.
+    expect(pay.deduction).toBe(8800);
+    expect(pay.net).toBe(167200);
+    // Rincian tetap memuat keempat komponen termasuk yang Rp 0 (agar tidak hilang diam-diam).
+    expect(pay.components).toHaveLength(4);
+    expect(pay.components.find((c) => c.id === "ded-basic")?.nominal).toBe(0);
+    expect(pay.components.find((c) => c.id === "ded-gross")?.nominal).toBe(
+      8800,
+    );
+    expect(pay.components.find((c) => c.id === "ded-gross")?.basis_persen).toBe(
+      "GROSS",
+    );
+  });
+
+  test("lembur hari kerja dan upah hari libur terpisah dan selalu berjumlah sama dengan overtime", async () => {
+    const { calculateEmployeePay } = await import("./payroll-calculator");
+    const overtimeTiers = [
+      {
+        id: "hk-1",
+        rule_type: "HARI_KERJA",
+        tier_order: 1,
+        hour_start: 0,
+        hour_end: 1,
+        multiplier: 1.5,
+        is_active: 1,
+      },
+      {
+        id: "hk-2",
+        rule_type: "HARI_KERJA",
+        tier_order: 2,
+        hour_start: 1,
+        hour_end: null,
+        multiplier: 2,
+        is_active: 1,
+      },
+    ];
+    const holidayTiers = [
+      {
+        id: "hl-1",
+        rule_type: "HARI_LIBUR",
+        tier_order: 1,
+        hour_start: 0,
+        hour_end: 8,
+        multiplier: 2,
+        is_active: 1,
+      },
+    ];
+    const pay = calculateEmployeePay(
+      {
+        idKaryawan: "K001",
+        salaryType: "HOURLY",
+        ratePerHour: 18750,
+        dailyRate: 0,
+        daysPresent: 2,
+        regularMinutes: 480,
+        overtimeMinutes: 120, // 1.5 + 2.0 = 3.5 index
+        holidayMinutes: 480, // 8 * 2 = 16 index
+        pajak: await konteks(),
+      },
+      {
+        overtimeTiers,
+        holidayTiers,
+        components: [],
+        taxRules: [],
+        bpjsRules: [],
+      },
+    );
+    expect(pay.workdayOvertime).toBe(65625);
+    expect(pay.holidaySalary).toBe(300000);
+    expect(pay.workdayOvertime + pay.holidaySalary).toBe(pay.overtime);
+  });
+
+  test("kontrol empat mata canApprovePayrollRun dan labelTaxCategory", async () => {
+    const { canApprovePayrollRun, labelTaxCategory } = await import(
+      "@/lib/constants/payroll"
+    );
+    expect(canApprovePayrollRun("admin", "direktur")).toBe(true);
+    expect(canApprovePayrollRun("admin", "admin")).toBe(false);
+    expect(canApprovePayrollRun("Admin", " admin ")).toBe(false);
+    expect(canApprovePayrollRun("", "admin")).toBe(true);
+
+    expect(labelTaxCategory("PASAL_17")).toBe("Pasal 17");
+    expect(labelTaxCategory("TER_A")).toBe("TER A");
+    expect(labelTaxCategory("TER_B")).toBe("TER B");
+    expect(labelTaxCategory("TER_C")).toBe("TER C");
+  });
+});

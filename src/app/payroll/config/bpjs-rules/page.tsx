@@ -183,7 +183,7 @@ export default function BpjsRulesPage() {
   }
 
   return (
-    <AppShell contentClassName="mx-auto w-full max-w-7xl space-y-6 px-4 py-6 sm:px-6 md:py-8 lg:px-8">
+    <AppShell contentClassName="w-full space-y-6 px-4 py-6 sm:px-6 md:py-8 lg:px-8">
       <div className="space-y-6">
         <PageHeader
           eyebrow="Konfigurasi BPJS"
@@ -222,6 +222,23 @@ export default function BpjsRulesPage() {
           }
         />
         <CatatanBatasJp />
+        <div className="rounded-xl border border-slate-800 bg-slate-900/60 px-4 py-3 text-xs text-slate-300 leading-relaxed">
+          <span className="font-semibold text-sky-400">
+            Mengapa tarif BPJS memakai persentase?
+          </span>{" "}
+          Sesuai regulasi BPJS Kesehatan &amp; Ketenagakerjaan (PPU), iuran
+          dihitung sebagai persentase dari gaji pokok + tunjangan tetap hingga
+          batas plafon upah maksimal (Wage Cap) dan dipakai otomatis sebagai
+          dasar premi PPh 21. Bila perusahaan memberi subsidi atau potongan BPJS
+          Mandiri bernominal tetap (Rp), tambahkan lewat menu{" "}
+          <Link
+            href="/payroll/config"
+            className="font-semibold text-sky-400 underline underline-offset-2 hover:text-sky-300"
+          >
+            Komponen Tunjangan &amp; Potongan
+          </Link>{" "}
+          dengan tipe kalkulasi <strong>Nominal Tetap (Rp)</strong>.
+        </div>
 
         {feedback ? (
           <FeedbackBanner

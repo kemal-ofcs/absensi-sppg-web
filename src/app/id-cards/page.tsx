@@ -1092,7 +1092,7 @@ export default function IdCardsPage() {
   if (!canAccessArea(user, "idcards")) redirect("/forbidden");
 
   return (
-    <AppShell contentClassName="mx-auto w-full max-w-7xl space-y-6 px-4 py-6 sm:px-6 lg:px-8">
+    <AppShell contentClassName="w-full space-y-6 px-4 py-6 sm:px-6 lg:px-8">
       {/* Header */}
       <PageHeader
         eyebrow="Identitas & Kartu Personil"

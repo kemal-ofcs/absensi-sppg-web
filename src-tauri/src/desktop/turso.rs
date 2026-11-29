@@ -2750,7 +2750,8 @@ impl TursoClient {
                     id_divisi TEXT,
                     id_jabatan TEXT,
                     id_atasan TEXT,
-                    id_keluar TEXT
+                    id_keluar TEXT,
+                    created_at TEXT
                 );"#,
                 vec![],
             ),
@@ -3832,7 +3833,8 @@ impl TursoClient {
                     applies_to TEXT NOT NULL DEFAULT 'ALL',
                     is_active INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
                     created_at TEXT NOT NULL DEFAULT (datetime('now')),
-                    dasar_bpjs INTEGER NOT NULL DEFAULT 0 CHECK (dasar_bpjs IN (0, 1))
+                    dasar_bpjs INTEGER NOT NULL DEFAULT 0 CHECK (dasar_bpjs IN (0, 1)),
+                    basis_persen TEXT NOT NULL DEFAULT 'BASIC' CHECK (basis_persen IN ('BASIC', 'GROSS'))
                 );"#,
                 vec![],
             ),
@@ -4058,6 +4060,8 @@ impl TursoClient {
             ("payroll_components", "created_at", "ALTER TABLE payroll_components ADD COLUMN created_at TEXT;"),
             // Tunjangan tetap = dasar BPJS (v45, Q-181 (a)). Bawaan tidak ditandai.
             ("payroll_components", "dasar_bpjs", "ALTER TABLE payroll_components ADD COLUMN dasar_bpjs INTEGER NOT NULL DEFAULT 0 CHECK (dasar_bpjs IN (0, 1));"),
+            ("payroll_components", "basis_persen", "ALTER TABLE payroll_components ADD COLUMN basis_persen TEXT NOT NULL DEFAULT 'BASIC' CHECK (basis_persen IN ('BASIC', 'GROSS'));"),
+            ("master_data", "created_at", "ALTER TABLE master_data ADD COLUMN created_at TEXT;"),
             // Pemisahan jam kerja hari libur (schema versi 14). Database cloud
             // yang sudah ada sudah memiliki payroll_items, sehingga CREATE TABLE
             // IF NOT EXISTS di pipeline tidak akan menambahkan kolomnya.
@@ -4664,6 +4668,17 @@ impl TursoClient {
             vec![],
         )
         .await?;
+        // v48: dasar persentase komponen gaji (`BASIC` | `GROSS`) & stempel waktu pembuatan karyawan.
+        self.query_one(
+            "INSERT OR IGNORE INTO schema_migration (version, name, applied_at) VALUES (48, 'payroll-basis-employee-created', datetime('now'));",
+            vec![],
+        )
+        .await?;
+        self.query_one(
+            "INSERT OR IGNORE INTO schema_migration (version, name, applied_at) VALUES (-2044, 'payroll-basis-employee-created-v1', datetime('now'));",
+            vec![],
+        )
+        .await?;
 
         Ok(())
     }
@@ -4902,7 +4917,7 @@ impl TursoClient {
                 // Sentinel WAJIB dinaikkan setiap kali ensure_schema menambah
                 // tabel atau kolom — nilainya di sini dan pada INSERT di atas
                 // harus selalu sama.
-                "SELECT COUNT(*) AS total FROM schema_migration WHERE version = -2043;",
+                "SELECT COUNT(*) AS total FROM schema_migration WHERE version = -2044;",
                 vec![],
             )
             .await
@@ -7866,8 +7881,8 @@ async fn apply_event_to_turso(
                         id_unik, kode_karyawan, nama, divisi, jabatan_status, no_hp, lp,
                         id_shift, status_aktif, tanggal_daftar, catatan, token_absensi,
                         qr_code, status_qr, jenis_personil, tanggal_mulai_aktif,
-                        tanggal_selesai_aktif, status_backup
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        tanggal_selesai_aktif, status_backup, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(NULLIF(?, ''), datetime('now')))
                     ON CONFLICT(id_unik) DO UPDATE SET
                         kode_karyawan = excluded.kode_karyawan,
                         nama = excluded.nama,
@@ -7885,7 +7900,8 @@ async fn apply_event_to_turso(
                         jenis_personil = excluded.jenis_personil,
                         tanggal_mulai_aktif = excluded.tanggal_mulai_aktif,
                         tanggal_selesai_aktif = {selesai},
-                        status_backup = excluded.status_backup;
+                        status_backup = excluded.status_backup,
+                        created_at = COALESCE(NULLIF(master_data.created_at, ''), excluded.created_at);
                 "#,
                     status = super::hr_keluar::status_aktif_keluar("excluded.status_aktif"),
                     selesai = super::hr_keluar::tanggal_selesai_keluar("excluded.tanggal_selesai_aktif"),
@@ -7918,6 +7934,7 @@ async fn apply_event_to_turso(
                                 .get("status_backup")
                                 .and_then(Value::as_str)
                                 .unwrap_or("NORMAL")),
+                            json!(row.get("created_at").and_then(Value::as_str)),
                         ],
                     )
                     .await?;
@@ -9549,8 +9566,8 @@ async fn apply_event_to_turso(
             if !id.is_empty() {
                 let sql = r#"
                     INSERT INTO payroll_components (
-                        id, name, category, calc_type, default_value, applies_to, is_active, dasar_bpjs
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                        id, name, category, calc_type, default_value, applies_to, is_active, dasar_bpjs, basis_persen
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?10)
                     ON CONFLICT(id) DO UPDATE SET
                         name = excluded.name,
                         category = excluded.category,
@@ -9558,11 +9575,18 @@ async fn apply_event_to_turso(
                         default_value = excluded.default_value,
                         applies_to = excluded.applies_to,
                         is_active = excluded.is_active,
-                        dasar_bpjs = CASE WHEN ?9 = 1 THEN excluded.dasar_bpjs ELSE payroll_components.dasar_bpjs END;
+                        dasar_bpjs = CASE WHEN ?9 = 1 THEN excluded.dasar_bpjs ELSE payroll_components.dasar_bpjs END,
+                        basis_persen = CASE WHEN ?11 = 1 THEN excluded.basis_persen ELSE payroll_components.basis_persen END;
                 "#;
-                // Perangkat v44 tidak mengenal kolomnya: kunci absen = tidak dibawa.
+                // Perangkat lama tidak mengenal kolom baru: kunci absen = tidak dibawa.
                 let bawa_dasar_bpjs = row.get("dasar_bpjs").is_some_and(|value| !value.is_null());
                 let dasar_bpjs = i64::from(row.get("dasar_bpjs").and_then(Value::as_i64) == Some(1));
+                let basis_raw = row.get("basis_persen").and_then(Value::as_str);
+                let bawa_basis_persen = matches!(basis_raw, Some("BASIC" | "GROSS"));
+                let basis_persen = match basis_raw {
+                    Some("GROSS") => "GROSS",
+                    _ => "BASIC",
+                };
                 turso
                     .query_one(
                         sql,
@@ -9582,6 +9606,8 @@ async fn apply_event_to_turso(
                             json!(row.get("is_active").and_then(Value::as_i64).unwrap_or(1)),
                             json!(dasar_bpjs),
                             json!(i64::from(bawa_dasar_bpjs)),
+                            json!(basis_persen),
+                            json!(i64::from(bawa_basis_persen)),
                         ],
                     )
                     .await?;
@@ -12671,7 +12697,7 @@ mod tests {
                     "DROP TABLE drv_upah_bayar;
                      DROP TABLE drv_upah_bayar_baris;
                      ALTER TABLE drv_laporan DROP COLUMN lokasi_palsu;
-                     DELETE FROM schema_migration WHERE version IN (35, 36, -2031, -2032, -2033, -2034, -2035, -2036, -2037, -2038, -2039, -2040, -2041, -2042, -2043);",
+                     DELETE FROM schema_migration WHERE version IN (35, 36, -2031, -2032, -2033, -2034, -2035, -2036, -2037, -2038, -2039, -2040, -2041, -2042, -2043, -2044);",
                 )
                 .expect("siapkan database lama");
 
@@ -12714,7 +12740,7 @@ mod tests {
                      ALTER TABLE hr_pengajuan DROP COLUMN id_shift_asal;
                      ALTER TABLE hr_pengajuan DROP COLUMN id_shift_tukar;
                      DELETE FROM hr_jenis_pengajuan WHERE id_jenis IN ('jns-lembur', 'jns-tukar-shift', 'jns-dinas-luar');
-                     DELETE FROM schema_migration WHERE version IN (38, 39, -2034, -2035, -2036, -2037, -2038, -2039, -2040, -2041, -2042, -2043);",
+                     DELETE FROM schema_migration WHERE version IN (38, 39, -2034, -2035, -2036, -2037, -2038, -2039, -2040, -2041, -2042, -2043, -2044);",
                 )
                 .expect("siapkan database lama");
 
@@ -12758,7 +12784,7 @@ mod tests {
                      ALTER TABLE hr_pengajuan_keputusan DROP COLUMN nominal_disetujui;
                      DELETE FROM hr_jenis_pengajuan WHERE kelompok = 'Reimburse';
                      DELETE FROM keu_akun WHERE id_akun = 'akun-beban-reimburse';
-                     DELETE FROM schema_migration WHERE version IN (39, -2035, -2036, -2037, -2038, -2039, -2040, -2041, -2042, -2043);",
+                     DELETE FROM schema_migration WHERE version IN (39, -2035, -2036, -2037, -2038, -2039, -2040, -2041, -2042, -2043, -2044);",
                 )
                 .expect("siapkan database lama");
 
@@ -12908,7 +12934,7 @@ mod tests {
                     "DROP TABLE hr_sp; DROP TABLE hr_keluar; DROP TABLE hr_keluar_rincian;
                      DROP TABLE hr_keluar_alasan;
                      ALTER TABLE master_data DROP COLUMN id_keluar;
-                     DELETE FROM schema_migration WHERE version IN (40, -2036, -2037, -2038, -2039, -2040, -2041, -2042, -2043);",
+                     DELETE FROM schema_migration WHERE version IN (40, -2036, -2037, -2038, -2039, -2040, -2041, -2042, -2043, -2044);",
                 )
                 .expect("siapkan database lama");
 
@@ -13139,7 +13165,7 @@ mod tests {
                     "DROP TABLE hr_kinerja_template; DROP TABLE hr_kinerja_aspek;
                      DROP TABLE hr_kinerja_jabatan; DROP TABLE hr_kinerja_penilaian;
                      DROP TABLE hr_kinerja_nilai; DROP TABLE hr_kinerja_keputusan;
-                     DELETE FROM schema_migration WHERE version IN (41, -2037, -2038, -2039, -2040, -2041, -2042, -2043);",
+                     DELETE FROM schema_migration WHERE version IN (41, -2037, -2038, -2039, -2040, -2041, -2042, -2043, -2044);",
                 )
                 .expect("siapkan database lama");
 
@@ -13187,7 +13213,7 @@ mod tests {
                 .execute_batch(
                     "DROP TABLE hr_lowongan; DROP TABLE hr_pelamar; DROP TABLE hr_pelamar_tahap;
                      DROP TABLE hr_pelamar_berkas; DROP TABLE hr_pelatihan; DROP TABLE hr_pelatihan_peserta;
-                     DELETE FROM schema_migration WHERE version IN (42, -2038, -2039, -2040, -2041, -2042, -2043);",
+                     DELETE FROM schema_migration WHERE version IN (42, -2038, -2039, -2040, -2041, -2042, -2043, -2044);",
                 )
                 .expect("siapkan database lama");
 
@@ -13237,7 +13263,7 @@ mod tests {
                      ALTER TABLE hr_pelatihan DROP COLUMN id_rencana;
                      INSERT INTO hr_pelatihan (id_pelatihan, nama, tanggal_mulai, tanggal_selesai, biaya, dicatat_oleh)
                        VALUES ('plt-lama', 'K3 Dasar', '2026-03-02', '2026-03-03', 1500000, 'hrd');
-                     DELETE FROM schema_migration WHERE version IN (43, -2039, -2040, -2041, -2042, -2043);",
+                     DELETE FROM schema_migration WHERE version IN (43, -2039, -2040, -2041, -2042, -2043, -2044);",
                 )
                 .expect("siapkan database lama");
 
@@ -13289,7 +13315,7 @@ mod tests {
             connection
                 .execute_batch(
                     "DROP TABLE app_bank; DROP TABLE app_bank_rekening; DROP TABLE app_bank_format;
-                     DELETE FROM schema_migration WHERE version IN (44, -2040, -2041, -2042, -2043);",
+                     DELETE FROM schema_migration WHERE version IN (44, -2040, -2041, -2042, -2043, -2044);",
                 )
                 .expect("siapkan database lama");
 
@@ -13318,7 +13344,7 @@ mod tests {
             connection
                 .execute_batch(
                     "UPDATE app_bank SET nama = 'Bank BCA', kode = NULL WHERE id_bank = 'bnk-014';
-                     DELETE FROM schema_migration WHERE version IN (44, -2040, -2041, -2042, -2043);",
+                     DELETE FROM schema_migration WHERE version IN (44, -2040, -2041, -2042, -2043, -2044);",
                 )
                 .expect("sunting bank bawaan");
             client.ensure_schema_current().await.expect("skema dijalankan ulang");
@@ -13373,7 +13399,7 @@ mod tests {
                      INSERT INTO bpjs_rules (id, component_code, component_name, rate_percentage, wage_cap, effective_date)
                        VALUES ('bpjs-jht-emp', 'JHT_EMP', 'JHT Karyawan', 2.0, NULL, '2024-01-01');
                      ALTER TABLE payroll_components DROP COLUMN dasar_bpjs;
-                     DELETE FROM schema_migration WHERE version IN (45, -2041, -2042, -2043);",
+                     DELETE FROM schema_migration WHERE version IN (45, -2041, -2042, -2043, -2044);",
                 )
                 .expect("siapkan database lama");
 
@@ -13464,6 +13490,103 @@ mod tests {
         });
     }
 
+    /// Database bersentinel `-2043` (v47) menerima kolom `payroll_components.basis_persen`
+    /// dan `master_data.created_at` lewat `ensure_schema_current`, dan handler
+    /// `payroll-component` mempertahankan `basis_persen` saat perangkat v47 tidak mengirimnya.
+    #[test]
+    fn sentinel_2044_memicu_kolom_v48_dan_pertahankan_basis_persen() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime uji");
+        runtime.block_on(async {
+            let dir = tempfile::tempdir().expect("direktori sementara");
+            let hub = dir.path().join("sppg-hub.db");
+            let client = TursoClient::local_file(
+                Url::parse("https://sentinel-2044.sppg.invalid").expect("origin uji"),
+                &hub,
+                Client::new(),
+            );
+            client.ensure_schema().await.expect("provisioning lokal");
+            let connection = rusqlite::Connection::open(&hub).expect("buka hub");
+
+            connection
+                .execute_batch(
+                    "ALTER TABLE payroll_components DROP COLUMN basis_persen;
+                     ALTER TABLE master_data DROP COLUMN created_at;
+                     DELETE FROM schema_migration WHERE version IN (48, -2044);",
+                )
+                .expect("siapkan database v47");
+
+            client.ensure_schema_current().await.expect("skema v48 mutakhir");
+
+            let kolom_basis: i64 = connection
+                .query_row(
+                    "SELECT COUNT(*) FROM pragma_table_info('payroll_components') WHERE name = 'basis_persen';",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("kolom basis_persen");
+            assert_eq!(kolom_basis, 1);
+
+            let kolom_created: i64 = connection
+                .query_row(
+                    "SELECT COUNT(*) FROM pragma_table_info('master_data') WHERE name = 'created_at';",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("kolom created_at");
+            assert_eq!(kolom_created, 1);
+
+            let terapkan = |payload: Value| {
+                let client = &client;
+                async move {
+                    let collector = StatementCollector::default();
+                    apply_event_to_turso(&collector, "payroll", "payroll-component", "comp-v48", &payload)
+                        .await
+                        .expect("event komponen");
+                    client
+                        .execute_atomic(collector.finish().expect("mutasi"))
+                        .await
+                        .expect("tulis komponen");
+                }
+            };
+            let dasar_payload = json!({
+                "id": "comp-v48",
+                "name": "Potongan Persen",
+                "category": "DEDUCTION",
+                "calc_type": "PERCENTAGE",
+                "default_value": 5.0,
+                "applies_to": "ALL",
+                "is_active": 1
+            });
+            let baca_basis = || -> String {
+                connection
+                    .query_row(
+                        "SELECT basis_persen FROM payroll_components WHERE id = 'comp-v48';",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .expect("baca basis_persen")
+            };
+            terapkan(dasar_payload.clone()).await;
+            assert_eq!(baca_basis(), "BASIC");
+
+            let mut ke_gross = dasar_payload.clone();
+            ke_gross["basis_persen"] = json!("GROSS");
+            terapkan(ke_gross).await;
+            assert_eq!(baca_basis(), "GROSS");
+
+            // Perangkat lama (v47) tidak mengirim `basis_persen` -> nilai GROSS dipertahankan.
+            terapkan(dasar_payload.clone()).await;
+            assert_eq!(baca_basis(), "GROSS");
+
+            let mut ke_basic = dasar_payload;
+            ke_basic["basis_persen"] = json!("BASIC");
+            terapkan(ke_basic).await;
+            assert_eq!(baca_basis(), "BASIC");
+        });
+    }
+
     /// Database bersentinel `-2031` (v35) menerima tabel HRIS, kolom
     /// organisasi `master_data`, dan migrasi teks divisi/jabatan → master.
     /// Ganti nama divisi lewat handler cloud memperbarui data kini, bukan
@@ -13492,7 +13615,7 @@ mod tests {
                      ALTER TABLE master_data DROP COLUMN id_divisi;
                      ALTER TABLE master_data DROP COLUMN id_jabatan;
                      ALTER TABLE master_data DROP COLUMN id_atasan;
-                     DELETE FROM schema_migration WHERE version IN (36, -2032, -2033, -2034, -2035, -2036, -2037, -2038, -2039, -2040, -2041, -2042, -2043);
+                     DELETE FROM schema_migration WHERE version IN (36, -2032, -2033, -2034, -2035, -2036, -2037, -2038, -2039, -2040, -2041, -2042, -2043, -2044);
                      INSERT INTO master_data (id_unik, kode_karyawan, nama, divisi, jabatan_status, id_shift) VALUES
                        ('K1', 'K1', 'Ana', 'Gudang', 'Staff', 1),
                        ('K2', 'K2', 'Budi', ' gudang ', '-', 1);
@@ -13565,7 +13688,7 @@ mod tests {
                 .execute_batch(
                     "DROP TABLE personil_wajah;
                      ALTER TABLE absensi_foto DROP COLUMN wajah_vonis;
-                     DELETE FROM schema_migration WHERE version IN (-2015, -2016, -2017, -2018, -2019, -2020, -2021, -2022, -2023, -2024, -2025, -2026, -2027, -2028, -2029, -2030, -2031, -2032, -2033, -2034, -2035, -2036, -2037, -2038, -2039, -2040, -2041, -2042, -2043);",
+                     DELETE FROM schema_migration WHERE version IN (-2015, -2016, -2017, -2018, -2019, -2020, -2021, -2022, -2023, -2024, -2025, -2026, -2027, -2028, -2029, -2030, -2031, -2032, -2033, -2034, -2035, -2036, -2037, -2038, -2039, -2040, -2041, -2042, -2043, -2044);",
                 )
                 .expect("siapkan database lama");
 
@@ -13605,7 +13728,7 @@ mod tests {
                      DROP TABLE inventory_barang;
                      DROP TABLE inventory_mutasi;
                      DROP TABLE inventory_unit;
-                     DELETE FROM schema_migration WHERE version IN (-2016, -2017, -2018, -2019, -2020, -2021, -2022, -2023, -2024, -2025, -2026, -2027, -2028, -2029, -2030, -2031, -2032, -2033, -2034, -2035, -2036, -2037, -2038, -2039, -2040, -2041, -2042, -2043);",
+                     DELETE FROM schema_migration WHERE version IN (-2016, -2017, -2018, -2019, -2020, -2021, -2022, -2023, -2024, -2025, -2026, -2027, -2028, -2029, -2030, -2031, -2032, -2033, -2034, -2035, -2036, -2037, -2038, -2039, -2040, -2041, -2042, -2043, -2044);",
                 )
                 .expect("siapkan database lama");
 
@@ -13644,7 +13767,7 @@ mod tests {
                     "DROP TABLE keu_akun;
                      DROP TABLE keu_jurnal;
                      DROP TABLE keu_jurnal_baris;
-                     DELETE FROM schema_migration WHERE version IN (-2017, -2018, -2019, -2020, -2021, -2022, -2023, -2024, -2025, -2026, -2027, -2028, -2029, -2030, -2031, -2032, -2033, -2034, -2035, -2036, -2037, -2038, -2039, -2040, -2041, -2042, -2043);",
+                     DELETE FROM schema_migration WHERE version IN (-2017, -2018, -2019, -2020, -2021, -2022, -2023, -2024, -2025, -2026, -2027, -2028, -2029, -2030, -2031, -2032, -2033, -2034, -2035, -2036, -2037, -2038, -2039, -2040, -2041, -2042, -2043, -2044);",
                 )
                 .expect("siapkan database lama");
 
@@ -13684,7 +13807,7 @@ mod tests {
                     "DROP TABLE keu_pinjaman;
                      DROP TABLE keu_pinjaman_mutasi;
                      DROP TABLE keu_pinjaman_tunda;
-                     DELETE FROM schema_migration WHERE version IN (-2018, -2019, -2020, -2021, -2022, -2023, -2024, -2025, -2026, -2027, -2028, -2029, -2030, -2031, -2032, -2033, -2034, -2035, -2036, -2037, -2038, -2039, -2040, -2041, -2042, -2043);",
+                     DELETE FROM schema_migration WHERE version IN (-2018, -2019, -2020, -2021, -2022, -2023, -2024, -2025, -2026, -2027, -2028, -2029, -2030, -2031, -2032, -2033, -2034, -2035, -2036, -2037, -2038, -2039, -2040, -2041, -2042, -2043, -2044);",
                 )
                 .expect("siapkan database lama");
 
@@ -13721,7 +13844,7 @@ mod tests {
             connection
                 .execute_batch(
                     "DROP TABLE keu_tutup_buku;
-                     DELETE FROM schema_migration WHERE version IN (-2019, -2020, -2021, -2022, -2023, -2024, -2025, -2026, -2027, -2028, -2029, -2030, -2031, -2032, -2033, -2034, -2035, -2036, -2037, -2038, -2039, -2040, -2041, -2042, -2043);",
+                     DELETE FROM schema_migration WHERE version IN (-2019, -2020, -2021, -2022, -2023, -2024, -2025, -2026, -2027, -2028, -2029, -2030, -2031, -2032, -2033, -2034, -2035, -2036, -2037, -2038, -2039, -2040, -2041, -2042, -2043, -2044);",
                 )
                 .expect("siapkan database lama");
 
@@ -13759,7 +13882,7 @@ mod tests {
                     "ALTER TABLE tbl_shift DROP COLUMN hari_kerja;
                      INSERT INTO tbl_shift (kode_shift, nama_shift, jam_masuk, jam_pulang, jam_kerja_normal_menit)
                      VALUES (77, 'Lama', '07:00', '15:00', 480);
-                     DELETE FROM schema_migration WHERE version IN (-2020, -2021, -2022, -2023, -2024, -2025, -2026, -2027, -2028, -2029, -2030, -2031, -2032, -2033, -2034, -2035, -2036, -2037, -2038, -2039, -2040, -2041, -2042, -2043);",
+                     DELETE FROM schema_migration WHERE version IN (-2020, -2021, -2022, -2023, -2024, -2025, -2026, -2027, -2028, -2029, -2030, -2031, -2032, -2033, -2034, -2035, -2036, -2037, -2038, -2039, -2040, -2041, -2042, -2043, -2044);",
                 )
                 .expect("siapkan database lama");
 

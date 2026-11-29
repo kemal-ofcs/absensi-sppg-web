@@ -141,7 +141,7 @@ export default function Home() {
   }
 
   return (
-    <AppShell contentClassName="mx-auto w-full max-w-7xl gap-8 px-4 py-6 sm:px-6 md:py-8 lg:px-8">
+    <AppShell contentClassName="w-full gap-8 px-4 py-6 sm:px-6 md:py-8 lg:px-8">
       {/* =========================================================================
           1. HERO COMMAND CENTER SECTION: Rich, Midnight Slate, Clean & Spacious
           ========================================================================= */}

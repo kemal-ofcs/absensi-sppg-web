@@ -190,7 +190,7 @@ export default function PayrollDashboardPage() {
   }
 
   return (
-    <AppShell contentClassName="mx-auto w-full max-w-7xl space-y-6 px-4 py-6 sm:px-6 md:py-8 lg:px-8">
+    <AppShell contentClassName="w-full space-y-6 px-4 py-6 sm:px-6 md:py-8 lg:px-8">
       <div className="space-y-6">
         <PageHeader
           eyebrow="Penggajian"

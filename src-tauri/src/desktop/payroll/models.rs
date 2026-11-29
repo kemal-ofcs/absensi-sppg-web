@@ -59,6 +59,8 @@ fn default_active() -> i64 {
 
 pub const SALARY_TYPE_HOURLY: &str = "HOURLY";
 pub const SALARY_TYPE_FLAT_DAILY: &str = "FLAT_DAILY";
+pub const BASIS_PERSEN_BASIC: &str = "BASIC";
+pub const BASIS_PERSEN_GROSS: &str = "GROSS";
 /// Rentang tarif harian yang diterima. Batas atasnya menangkap salah ketik
 /// satu nol; cerminannya ada di route `config/salary` (Web).
 pub const DAILY_RATE_MIN: i64 = 1_000;
@@ -67,6 +69,22 @@ pub const PTKP_STATUSES: [&str; 8] = ["TK/0", "TK/1", "TK/2", "TK/3", "K/0", "K/
 
 fn default_salary_type() -> String {
     SALARY_TYPE_HOURLY.to_string()
+}
+
+fn default_basis_persen() -> String {
+    BASIS_PERSEN_BASIC.to_string()
+}
+
+/// Kontrol empat mata: pembuat batch tidak dapat menyetujui batch buatannya
+/// sendiri (`REVIEWED` -> `APPROVED`). Data lama tanpa `created_by` tetap
+/// diizinkan. Cerminan `canApprovePayrollRun` di TypeScript.
+pub fn can_approve_payroll_run(created_by: &str, approver_username: &str) -> bool {
+    let creator = created_by.trim();
+    let approver = approver_username.trim();
+    if creator.is_empty() {
+        return true;
+    }
+    !creator.eq_ignore_ascii_case(approver)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -98,6 +116,10 @@ pub struct PayrollComponent {
     /// 1 = tunjangan tetap, ikut dasar BPJS (v45, Q-181 (a)). Hanya ALLOWANCE.
     #[serde(default)]
     pub dasar_bpjs: i64,
+    /// Dasar hitung komponen bertipe `PERCENTAGE`: `BASIC` (gaji pokok) atau
+    /// `GROSS` (total bruto termasuk lembur/libur).
+    #[serde(default = "default_basis_persen")]
+    pub basis_persen: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -267,6 +289,41 @@ pub struct PayrollAuditLog {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HolidayWorkEntry {
+    pub tanggal: String,
+    pub jam: f64,
+    pub alasan: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BulkSalaryConfigInput {
+    #[serde(default = "default_salary_type")]
+    pub salary_type: String,
+    #[serde(default)]
+    pub rate_per_hour: i64,
+    #[serde(default)]
+    pub daily_rate: i64,
+    #[serde(default)]
+    pub ptkp_status: String,
+    pub effective_date: String,
+    #[serde(default)]
+    pub jenis_personil: Option<String>,
+    #[serde(default)]
+    pub divisi: Option<String>,
+    #[serde(default)]
+    pub id_cabang: Option<String>,
+    #[serde(default)]
+    pub overwrite_existing: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BulkSalaryConfigResult {
+    pub total_applied: i64,
+    pub total_skipped: i64,
+    pub total_candidates: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PayrollRecapRow {
     pub id_karyawan: String,
     pub nama_karyawan: String,
@@ -343,6 +400,18 @@ pub struct PayrollRecapRow {
     /// Hasil `pajak::hitung_pph` (metode, kategori, tanda) untuk layar rekap.
     #[serde(default)]
     pub pajak: serde_json::Value,
+    #[serde(default)]
+    pub est_workday_overtime_salary: i64,
+    #[serde(default)]
+    pub est_holiday_salary: i64,
+    #[serde(default)]
+    pub total_hari_kerja: i64,
+    #[serde(default)]
+    pub total_hari_libur: i64,
+    #[serde(default)]
+    pub holiday_dates: Vec<HolidayWorkEntry>,
+    #[serde(default)]
+    pub components_breakdown: Vec<serde_json::Value>,
 }
 
 #[cfg(test)]

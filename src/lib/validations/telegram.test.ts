@@ -87,6 +87,7 @@ import {
   TELEGRAM_DRAIN_PILIH_SQL,
   TELEGRAM_INSERT_ANTREAN_PARKIR_SQL,
   TELEGRAM_KEJADIAN,
+  TELEGRAM_SQL_GAJI_STATUS,
   TELEGRAM_SQL_HR_DOKUMEN,
   TELEGRAM_SQL_HR_KINERJA_JENIS,
   TELEGRAM_SQL_HR_KINERJA_MENUNGGU,
@@ -417,6 +418,26 @@ describe("aturan murni Telegram", () => {
       oleh: "Bendahara",
       catatan: "",
     };
+    expect(
+      pesanGajiStatus({
+        ...isi,
+        status: "DRAFT",
+        oleh: "Admin",
+        catatan: "Batch payroll dibuat.",
+      }),
+    ).toBe(
+      "💼 Proses gaji 01/10/2026–31/10/2026 dibuat (draft)\n42 pegawai · total bersih Rp187.400.000\nOleh: Admin",
+    );
+    expect(
+      pesanGajiStatus({
+        ...isi,
+        status: "SUBMITTED",
+        oleh: "Admin",
+        catatan: "Siap direview",
+      }),
+    ).toBe(
+      "💼 Proses gaji 01/10/2026–31/10/2026 diajukan untuk review\n42 pegawai · total bersih Rp187.400.000\nOleh: Admin\nCatatan: Siap direview",
+    );
     expect(pesanGajiStatus(isi)).toBe(
       "💼 Proses gaji 01/10/2026–31/10/2026 menunggu persetujuan\n42 pegawai · total bersih Rp187.400.000\nOleh: Bendahara",
     );
@@ -431,7 +452,7 @@ describe("aturan murni Telegram", () => {
         catatan: "transfer",
       }),
     ).toBe(
-      "💼 Proses gaji 26/09/2026–25/10/2026 sudah dibayar\n40 pegawai · total bersih Rp150.000.000\nOleh: Bendahara",
+      "💼 Proses gaji 26/09/2026–25/10/2026 sudah dibayar\n40 pegawai · total bersih Rp150.000.000\nOleh: Bendahara\nCatatan: transfer",
     );
     expect(
       pesanGajiStatus({
@@ -446,7 +467,7 @@ describe("aturan murni Telegram", () => {
     expect(
       pesanGajiStatus({
         ...isi,
-        status: "SUBMITTED",
+        status: "UNKNOWN",
         totalBersih: 1,
         oleh: "x",
       }),
@@ -463,6 +484,7 @@ describe("aturan murni Telegram", () => {
     expect(pesanGajiStatus({ ...kecil, pegawai: 3 })).toBe(
       "💼 Proses gaji 01/10/2026–31/10/2026 disetujui\n3 pegawai · total bersih Rp9.000.000\nOleh: Direktur",
     );
+    expect(bacaTelegramRs()).toContain(`"${TELEGRAM_SQL_GAJI_STATUS}"`);
   });
 
   test("pemetaan kejadian", () => {

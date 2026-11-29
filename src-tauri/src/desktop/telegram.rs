@@ -175,8 +175,10 @@ const SQL_GAJI_STATUS: &str = "SELECT a.id, a.new_status, a.notes, r.period_star
 FROM payroll_audit_logs a
 JOIN payroll_runs r ON r.id = a.payroll_run_id
 LEFT JOIN master_operator o ON o.username = a.performed_by
-WHERE a.action = 'TRANSITION_STATUS'
-  AND a.new_status IN ('REVIEWED', 'APPROVED', 'PAID', 'REJECTED')
+WHERE (
+    (a.action = 'CREATE_RUN' AND a.new_status = 'DRAFT')
+    OR (a.action = 'TRANSITION_STATUS' AND a.new_status IN ('DRAFT', 'SUBMITTED', 'REVIEWED', 'APPROVED', 'PAID', 'REJECTED'))
+  )
   AND datetime(a.created_at) >= datetime(?) AND datetime(a.created_at) >= datetime('now', '-7 days')
   AND NOT EXISTS (SELECT 1 FROM notifikasi_telegram n WHERE n.id_notifikasi = 'gaji:' || a.id)
 ORDER BY datetime(a.created_at), a.id
@@ -895,6 +897,8 @@ pub fn pesan_gaji_status(
     catatan: &str,
 ) -> Option<String> {
     let frasa = match status {
+        "DRAFT" => "dibuat (draft)",
+        "SUBMITTED" => "diajukan untuk review",
         "REVIEWED" => "menunggu persetujuan",
         "APPROVED" => "disetujui",
         "PAID" => "sudah dibayar",
@@ -917,8 +921,17 @@ pub fn pesan_gaji_status(
         },
         format!("Oleh: {oleh}"),
     ];
-    if status == "REJECTED" && !catatan.trim().is_empty() {
-        baris.push(format!("Alasan: {}", potong(catatan, 300)));
+    let catatan_bersih = catatan.trim();
+    if status == "REJECTED" && !catatan_bersih.is_empty() {
+        baris.push(format!("Alasan: {}", potong(catatan_bersih, 300)));
+    } else if !catatan_bersih.is_empty()
+        && !(status == "DRAFT"
+            && matches!(
+                catatan_bersih,
+                "Batch payroll dibuat." | "Initial payroll run generation"
+            ))
+    {
+        baris.push(format!("Catatan: {}", potong(catatan_bersih, 300)));
     }
     Some(baris.join("\n"))
 }
@@ -2966,19 +2979,27 @@ mod tests {
     #[test]
     fn isi_pesan_gaji() {
         assert_eq!(
+            pesan_gaji_status("DRAFT", "2026-10-01", "2026-10-31", 42, 187_400_000, "Admin", "Batch payroll dibuat."),
+            Some("💼 Proses gaji 01/10/2026–31/10/2026 dibuat (draft)\n42 pegawai · total bersih Rp187.400.000\nOleh: Admin".to_owned())
+        );
+        assert_eq!(
+            pesan_gaji_status("SUBMITTED", "2026-10-01", "2026-10-31", 42, 187_400_000, "Admin", "Siap direview"),
+            Some("💼 Proses gaji 01/10/2026–31/10/2026 diajukan untuk review\n42 pegawai · total bersih Rp187.400.000\nOleh: Admin\nCatatan: Siap direview".to_owned())
+        );
+        assert_eq!(
             pesan_gaji_status("REVIEWED", "2026-10-01", "2026-10-31", 42, 187_400_000, "Bendahara", ""),
             Some("💼 Proses gaji 01/10/2026–31/10/2026 menunggu persetujuan\n42 pegawai · total bersih Rp187.400.000\nOleh: Bendahara".to_owned())
         );
         assert_eq!(
             pesan_gaji_status("PAID", "2026-09-26", "2026-10-25", 40, 150_000_000, "Bendahara", "transfer"),
-            Some("💼 Proses gaji 26/09/2026–25/10/2026 sudah dibayar\n40 pegawai · total bersih Rp150.000.000\nOleh: Bendahara".to_owned())
+            Some("💼 Proses gaji 26/09/2026–25/10/2026 sudah dibayar\n40 pegawai · total bersih Rp150.000.000\nOleh: Bendahara\nCatatan: transfer".to_owned())
         );
         assert_eq!(
             pesan_gaji_status("REJECTED", "2026-10-01", "2026-10-31", 42, 187_400_000, "Direktur", "Lembur belum diverifikasi"),
             Some("💼 Proses gaji 01/10/2026–31/10/2026 ditolak\n42 pegawai · total bersih Rp187.400.000\nOleh: Direktur\nAlasan: Lembur belum diverifikasi".to_owned())
         );
         assert_eq!(
-            pesan_gaji_status("SUBMITTED", "2026-10-01", "2026-10-31", 42, 1, "x", ""),
+            pesan_gaji_status("UNKNOWN", "2026-10-01", "2026-10-31", 42, 1, "x", ""),
             None
         );
         assert_eq!(

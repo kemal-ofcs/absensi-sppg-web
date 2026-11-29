@@ -88,6 +88,12 @@ export default function KaryawanPage() {
   const [filterStatus, setFilterStatus] = useState<string>("");
   const [filterBackup, setFilterBackup] = useState<string>("");
   const [filterDivisi, setFilterDivisi] = useState<string>("");
+  const [filterCabang, setFilterCabang] = useState<string>("");
+  const [filterJenis, setFilterJenis] = useState<string>("");
+  const [filterShift, setFilterShift] = useState<string>("");
+  const [sortBy, setSortBy] = useState<
+    "terbaru" | "nama_asc" | "nama_desc" | "masuk_terbaru"
+  >("terbaru");
   const [terpilih, setTerpilih] = useState<string[]>([]);
   const importInputRef = useRef<HTMLInputElement>(null);
   const isSubmittingRef = useRef<boolean>(false);
@@ -225,15 +231,79 @@ export default function KaryawanPage() {
     };
   }, [detailKaryawan]);
 
-  // Extract unique divisions for filter — memoized to avoid recalc on every render
-  // `status_backup` tidak tersedia sebagai parameter di gateway, jadi disaring
-  // di sisi klien — pola yang sama dipakai versi Mobile.
+  const jenisOptions = useMemo(
+    () =>
+      [
+        ...new Set(
+          karyawanList
+            .map((row) => String(row.jenis_personil ?? "").trim())
+            .filter(Boolean),
+        ),
+      ].sort(),
+    [karyawanList],
+  );
+
+  const hasActiveFilters = Boolean(
+    appliedSearch ||
+      filterDivisi ||
+      filterCabang ||
+      filterJenis ||
+      filterShift ||
+      filterStatus ||
+      filterBackup ||
+      sortBy !== "terbaru",
+  );
+
   const karyawanTampil = useMemo(() => {
-    if (!filterBackup) return karyawanList;
-    return karyawanList.filter(
-      (row) => String(row.status_backup ?? "NORMAL") === filterBackup,
-    );
-  }, [karyawanList, filterBackup]);
+    const filtered = karyawanList.filter((row) => {
+      if (
+        filterBackup &&
+        String(row.status_backup ?? "NORMAL") !== filterBackup
+      )
+        return false;
+      if (filterCabang && String(row.id_cabang ?? "") !== filterCabang)
+        return false;
+      if (
+        filterJenis &&
+        String(row.jenis_personil ?? "")
+          .trim()
+          .toLowerCase() !== filterJenis.toLowerCase()
+      ) {
+        return false;
+      }
+      if (filterShift && String(row.id_shift ?? "") !== filterShift)
+        return false;
+      return true;
+    });
+
+    if (sortBy === "terbaru") return filtered;
+    const sorted = [...filtered];
+    if (sortBy === "nama_asc") {
+      sorted.sort((a, b) =>
+        String(a.nama ?? "").localeCompare(String(b.nama ?? ""), "id"),
+      );
+    } else if (sortBy === "nama_desc") {
+      sorted.sort((a, b) =>
+        String(b.nama ?? "").localeCompare(String(a.nama ?? ""), "id"),
+      );
+    } else if (sortBy === "masuk_terbaru") {
+      sorted.sort((a, b) => {
+        const cmp = String(b.tanggal_daftar ?? "").localeCompare(
+          String(a.tanggal_daftar ?? ""),
+        );
+        if (cmp !== 0) return cmp;
+        return String(a.nama ?? "").localeCompare(String(b.nama ?? ""), "id");
+      });
+    }
+    return sorted;
+  }, [
+    karyawanList,
+    filterBackup,
+    filterCabang,
+    filterJenis,
+    filterShift,
+    sortBy,
+  ]);
 
   const idKaryawanTampil = useMemo(
     () => karyawanTampil.map((row) => String(row.id_unik)),
@@ -612,7 +682,7 @@ export default function KaryawanPage() {
   if (!canAccessArea(user, "karyawan")) redirect("/forbidden");
 
   return (
-    <AppShell contentClassName="mx-auto w-full max-w-7xl space-y-6 px-4 py-6 sm:px-6 md:py-8 lg:px-8">
+    <AppShell contentClassName="w-full space-y-6 px-4 py-6 sm:px-6 md:py-8 lg:px-8">
       <PageHeader
         eyebrow="Master Data Management"
         title="Manajemen Master Data Karyawan"
@@ -715,9 +785,10 @@ export default function KaryawanPage() {
 
         <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
           <PilihCari
+            id="karyawan-filter-divisi"
             value={filterDivisi}
             onChange={(e) => setFilterDivisi(e.target.value)}
-            className="min-h-10 w-56 rounded-xl border border-slate-800 bg-slate-950 px-3 text-xs text-slate-300 outline-none focus:border-sky-500"
+            className="min-h-10 w-44 rounded-xl border border-slate-800 bg-slate-950 px-3 text-xs text-slate-300 outline-none focus:border-sky-500"
           >
             <option value="">Semua Divisi</option>
             {divisions.map((div) => (
@@ -727,7 +798,54 @@ export default function KaryawanPage() {
             ))}
           </PilihCari>
 
+          {(org?.cabang ?? []).length > 0 ? (
+            <PilihCari
+              id="karyawan-filter-cabang"
+              value={filterCabang}
+              onChange={(e) => setFilterCabang(e.target.value)}
+              className="min-h-10 w-44 rounded-xl border border-slate-800 bg-slate-950 px-3 text-xs text-slate-300 outline-none focus:border-sky-500"
+            >
+              <option value="">Semua Cabang</option>
+              {(org?.cabang ?? []).map((c) => (
+                <option key={c.id_cabang} value={c.id_cabang}>
+                  {c.nama}
+                </option>
+              ))}
+            </PilihCari>
+          ) : null}
+
           <select
+            id="karyawan-filter-jenis"
+            value={filterJenis}
+            onChange={(e) => setFilterJenis(e.target.value)}
+            className="min-h-10 rounded-xl border border-slate-800 bg-slate-950 px-3 text-xs text-slate-300 outline-none focus:border-sky-500"
+            aria-label="Saring berdasarkan jenis personil"
+          >
+            <option value="">Semua Jenis</option>
+            {jenisOptions.map((jenis) => (
+              <option key={jenis} value={jenis}>
+                {jenis}
+              </option>
+            ))}
+          </select>
+
+          <select
+            id="karyawan-filter-shift"
+            value={filterShift}
+            onChange={(e) => setFilterShift(e.target.value)}
+            className="min-h-10 rounded-xl border border-slate-800 bg-slate-950 px-3 text-xs text-slate-300 outline-none focus:border-sky-500"
+            aria-label="Saring berdasarkan shift kerja"
+          >
+            <option value="">Semua Shift</option>
+            {shiftList.map((s) => (
+              <option key={String(s.id_shift)} value={String(s.id_shift)}>
+                {String(s.nama_shift)}
+              </option>
+            ))}
+          </select>
+
+          <select
+            id="karyawan-filter-status"
             value={filterStatus}
             onChange={(e) => setFilterStatus(e.target.value)}
             className="min-h-10 rounded-xl border border-slate-800 bg-slate-950 px-3 text-xs text-slate-300 outline-none focus:border-sky-500"
@@ -738,6 +856,7 @@ export default function KaryawanPage() {
           </select>
 
           <select
+            id="karyawan-filter-backup"
             value={filterBackup}
             onChange={(e) => setFilterBackup(e.target.value)}
             className="min-h-10 rounded-xl border border-slate-800 bg-slate-950 px-3 text-xs text-slate-300 outline-none focus:border-sky-500"
@@ -747,6 +866,47 @@ export default function KaryawanPage() {
             <option value="NORMAL">Karyawan Utama</option>
             <option value="BACKUP">Sedang Jadi Backup</option>
           </select>
+
+          <select
+            id="karyawan-sort-select"
+            value={sortBy}
+            onChange={(e) =>
+              setSortBy(
+                e.target.value as
+                  | "terbaru"
+                  | "nama_asc"
+                  | "nama_desc"
+                  | "masuk_terbaru",
+              )
+            }
+            className="min-h-10 rounded-xl border border-slate-800 bg-slate-950 px-3 text-xs text-slate-300 outline-none focus:border-sky-500"
+            aria-label="Urutkan daftar karyawan"
+          >
+            <option value="terbaru">Urut: Terbaru Ditambahkan</option>
+            <option value="masuk_terbaru">Urut: Tanggal Masuk Terbaru</option>
+            <option value="nama_asc">Urut: Nama A–Z</option>
+            <option value="nama_desc">Urut: Nama Z–A</option>
+          </select>
+
+          {hasActiveFilters ? (
+            <button
+              type="button"
+              onClick={() => {
+                setSearch("");
+                setAppliedSearch("");
+                setFilterDivisi("");
+                setFilterCabang("");
+                setFilterJenis("");
+                setFilterShift("");
+                setFilterStatus("");
+                setFilterBackup("");
+                setSortBy("terbaru");
+              }}
+              className="min-h-10 rounded-xl border border-slate-700 bg-slate-800 px-3 text-xs font-semibold text-slate-200 hover:bg-slate-700"
+            >
+              Reset Filter
+            </button>
+          ) : null}
         </div>
       </form>
 
@@ -1507,14 +1667,26 @@ export default function KaryawanPage() {
                   id="employee-reg-date"
                   type="date"
                   value={formData.tanggal_daftar || ""}
-                  onChange={(e) =>
+                  onChange={(e) => {
+                    const nextDaftar = e.target.value;
                     setFormData({
                       ...formData,
-                      tanggal_daftar: e.target.value,
-                    })
-                  }
+                      tanggal_daftar: nextDaftar,
+                    });
+                    setFormErrors((prev) => {
+                      const next = { ...prev };
+                      delete next.tanggal_daftar;
+                      delete next.tanggal_mulai_aktif;
+                      return next;
+                    });
+                  }}
                   className="min-h-10 w-full rounded-xl border border-slate-800 bg-slate-950 px-3 text-white outline-none focus:border-sky-500"
                 />
+                {formErrors.tanggal_daftar ? (
+                  <p className="mt-1 text-[11px] text-rose-400">
+                    {formErrors.tanggal_daftar}
+                  </p>
+                ) : null}
               </div>
             </div>
 
@@ -1530,15 +1702,27 @@ export default function KaryawanPage() {
                 <input
                   id="employee-start-date"
                   type="date"
+                  min={formData.tanggal_daftar || undefined}
                   value={formData.tanggal_mulai_aktif || ""}
-                  onChange={(e) =>
+                  onChange={(e) => {
                     setFormData({
                       ...formData,
                       tanggal_mulai_aktif: e.target.value,
-                    })
-                  }
+                    });
+                    setFormErrors((prev) => {
+                      const next = { ...prev };
+                      delete next.tanggal_mulai_aktif;
+                      delete next.tanggal_selesai_aktif;
+                      return next;
+                    });
+                  }}
                   className="min-h-10 w-full rounded-xl border border-slate-800 bg-slate-950 px-3 text-white outline-none focus:border-sky-500"
                 />
+                {formErrors.tanggal_mulai_aktif ? (
+                  <p className="mt-1 text-[11px] text-rose-400">
+                    {formErrors.tanggal_mulai_aktif}
+                  </p>
+                ) : null}
               </div>
               <div>
                 <label
@@ -1550,15 +1734,30 @@ export default function KaryawanPage() {
                 <input
                   id="employee-end-date"
                   type="date"
+                  min={
+                    formData.tanggal_mulai_aktif ||
+                    formData.tanggal_daftar ||
+                    undefined
+                  }
                   value={formData.tanggal_selesai_aktif || ""}
-                  onChange={(e) =>
+                  onChange={(e) => {
                     setFormData({
                       ...formData,
                       tanggal_selesai_aktif: e.target.value,
-                    })
-                  }
+                    });
+                    setFormErrors((prev) => {
+                      const next = { ...prev };
+                      delete next.tanggal_selesai_aktif;
+                      return next;
+                    });
+                  }}
                   className="min-h-10 w-full rounded-xl border border-slate-800 bg-slate-950 px-3 text-white outline-none focus:border-sky-500"
                 />
+                {formErrors.tanggal_selesai_aktif ? (
+                  <p className="mt-1 text-[11px] text-rose-400">
+                    {formErrors.tanggal_selesai_aktif}
+                  </p>
+                ) : null}
               </div>
             </div>
 

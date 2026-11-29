@@ -261,8 +261,10 @@ export const TELEGRAM_SQL_GAJI_STATUS = `SELECT a.id, a.new_status, a.notes, r.p
 FROM payroll_audit_logs a
 JOIN payroll_runs r ON r.id = a.payroll_run_id
 LEFT JOIN master_operator o ON o.username = a.performed_by
-WHERE a.action = 'TRANSITION_STATUS'
-  AND a.new_status IN ('REVIEWED', 'APPROVED', 'PAID', 'REJECTED')
+WHERE (
+    (a.action = 'CREATE_RUN' AND a.new_status = 'DRAFT')
+    OR (a.action = 'TRANSITION_STATUS' AND a.new_status IN ('DRAFT', 'SUBMITTED', 'REVIEWED', 'APPROVED', 'PAID', 'REJECTED'))
+  )
   AND datetime(a.created_at) >= datetime(?) AND datetime(a.created_at) >= datetime('now', '-7 days')
   AND NOT EXISTS (SELECT 1 FROM notifikasi_telegram n WHERE n.id_notifikasi = 'gaji:' || a.id)
 ORDER BY datetime(a.created_at), a.id
@@ -1116,11 +1118,18 @@ export function pesanBukaBuku(
 export const MIN_PEGAWAI_NOMINAL_GAJI = 3;
 
 const FRASA_STATUS_GAJI: Record<string, string> = {
+  DRAFT: "dibuat (draft)",
+  SUBMITTED: "diajukan untuk review",
   REVIEWED: "menunggu persetujuan",
   APPROVED: "disetujui",
   PAID: "sudah dibayar",
   REJECTED: "ditolak",
 };
+
+const CATATAN_BAWAAN_DRAFT_GAJI = new Set([
+  "Batch payroll dibuat.",
+  "Initial payroll run generation",
+]);
 
 export interface IsiGajiStatus {
   status: string;
@@ -1147,8 +1156,14 @@ export function pesanGajiStatus(isi: IsiGajiStatus): string | null {
       : `${isi.pegawai} pegawai · total bersih ${formatRupiah(isi.totalBersih)}`,
     `Oleh: ${isi.oleh}`,
   ];
-  if (isi.status === "REJECTED" && isi.catatan.trim() !== "") {
-    baris.push(`Alasan: ${potong(isi.catatan, 300)}`);
+  const catatanBersih = isi.catatan.trim();
+  if (isi.status === "REJECTED" && catatanBersih !== "") {
+    baris.push(`Alasan: ${potong(catatanBersih, 300)}`);
+  } else if (
+    catatanBersih !== "" &&
+    !(isi.status === "DRAFT" && CATATAN_BAWAAN_DRAFT_GAJI.has(catatanBersih))
+  ) {
+    baris.push(`Catatan: ${potong(catatanBersih, 300)}`);
   }
   return baris.join("\n");
 }

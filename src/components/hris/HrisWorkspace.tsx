@@ -90,6 +90,9 @@ export function HrisWorkspace() {
     new Map(),
   );
   const [cari, setCari] = useState("");
+  const [urut, setUrut] = useState<"terbaru" | "nama_asc" | "nama_desc">(
+    "terbaru",
+  );
   const [dipilih, setDipilih] = useState<string | null>(karyawanUrl);
   // Tab rincian yang dibuka langsung dari kartu "Perlu perhatian".
   const [tabRincian, setTabRincian] = useState<TabRincian>(() =>
@@ -139,14 +142,26 @@ export function HrisWorkspace() {
 
   const tampil = useMemo(() => {
     const kata = cari.trim().toLowerCase();
-    return karyawan.filter(
+    const filtered = karyawan.filter(
       (k) =>
         !kata ||
         [k.nama, k.kode_karyawan, k.divisi, k.jabatan_status]
           .map((v) => String(v ?? "").toLowerCase())
           .some((v) => v.includes(kata)),
     );
-  }, [karyawan, cari]);
+    if (urut === "terbaru") return filtered;
+    const sorted = [...filtered];
+    if (urut === "nama_asc") {
+      sorted.sort((a, b) =>
+        String(a.nama ?? "").localeCompare(String(b.nama ?? ""), "id"),
+      );
+    } else {
+      sorted.sort((a, b) =>
+        String(b.nama ?? "").localeCompare(String(a.nama ?? ""), "id"),
+      );
+    }
+    return sorted;
+  }, [karyawan, cari, urut]);
 
   const pilihan = karyawan.find((k) => String(k.id_unik) === dipilih) ?? null;
 
@@ -210,6 +225,21 @@ export function HrisWorkspace() {
                 placeholder="Cari nama, kode, divisi, jabatan..."
                 className="min-h-10 w-full rounded-xl border border-slate-800 bg-slate-950 px-3 text-white outline-none focus:border-sky-500"
               />
+              <select
+                id="hris-urut"
+                value={urut}
+                onChange={(e) =>
+                  setUrut(
+                    e.target.value as "terbaru" | "nama_asc" | "nama_desc",
+                  )
+                }
+                aria-label="Urutkan daftar karyawan HRIS"
+                className="min-h-10 w-full rounded-xl border border-slate-800 bg-slate-950 px-3 text-xs text-slate-300 outline-none focus:border-sky-500"
+              >
+                <option value="terbaru">Urut: Terbaru Ditambahkan</option>
+                <option value="nama_asc">Urut: Nama A–Z</option>
+                <option value="nama_desc">Urut: Nama Z–A</option>
+              </select>
               {bolehImpor ? (
                 <button
                   type="button"

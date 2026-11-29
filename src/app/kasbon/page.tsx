@@ -17,7 +17,7 @@ export default function KasbonPage() {
   }
 
   return (
-    <AppShell contentClassName="mx-auto w-full max-w-7xl px-4 sm:px-6 lg:px-8">
+    <AppShell contentClassName="w-full px-4 sm:px-6 lg:px-8">
       <div className="space-y-6 py-6 md:py-8">
         <PageHeader
           eyebrow="Keuangan"

@@ -9,8 +9,10 @@ use tauri::State;
 use super::engine::{KonteksPajak, PayInput, PayRules, PayrollCalculator};
 use super::pajak::{self, ItemPembanding};
 use super::models::{
-    BpjsRule, OvertimeTierRule, PayrollAuditLog, PayrollComponent, PayrollItem, PayrollRecapRow,
-    PayrollRun, PayrollStatus, SalaryConfig, TaxRule, SALARY_TYPE_FLAT_DAILY,
+    can_approve_payroll_run, BpjsRule, BulkSalaryConfigInput, BulkSalaryConfigResult,
+    HolidayWorkEntry, OvertimeTierRule, PayrollAuditLog, PayrollComponent, PayrollItem,
+    PayrollRecapRow, PayrollRun, PayrollStatus, SalaryConfig, TaxRule, BASIS_PERSEN_BASIC,
+    BASIS_PERSEN_GROSS, PTKP_STATUSES, SALARY_TYPE_FLAT_DAILY,
 };
 use crate::desktop::config::DesktopState;
 use crate::desktop::loan;
@@ -289,6 +291,146 @@ pub async fn desktop_bulk_apply_flat_daily(
     Ok(targets.len() as i64)
 }
 
+/// Menerapkan rate gaji (`HOURLY` atau `FLAT_DAILY`) secara massal berdasarkan
+/// cakupan aktif (semua karyawan, jenis personil, divisi, dan/atau cabang).
+/// Bawaan `overwrite_existing = false` hanya mengisi karyawan yang belum punya
+/// konfigurasi gaji, dan PTKP kosong mempertahankan PTKP terakhir (bawaan TK/0).
+#[tauri::command]
+pub async fn desktop_save_salary_configs_bulk(
+    state: State<'_, DesktopState>,
+    input: BulkSalaryConfigInput,
+) -> Result<BulkSalaryConfigResult, CommandError> {
+    let operator = require_permission(&state, "payroll.config.manage")?;
+
+    let ptkp_override = input.ptkp_status.trim().to_uppercase();
+    if !ptkp_override.is_empty() && !PTKP_STATUSES.contains(&ptkp_override.as_str()) {
+        return Err(CommandError::new("VALIDATION_ERROR", "Status PTKP tidak dikenal."));
+    }
+
+    // Validasi bentuk skema & nominal sekali sebelum menyentuh database.
+    SalaryConfig {
+        id: String::new(),
+        id_karyawan: "VALIDATION_PLACEHOLDER".to_string(),
+        rate_per_hour: input.rate_per_hour,
+        ptkp_status: if ptkp_override.is_empty() {
+            "TK/0".to_string()
+        } else {
+            ptkp_override.clone()
+        },
+        effective_date: input.effective_date.clone(),
+        created_by: String::new(),
+        created_at: String::new(),
+        salary_type: input.salary_type.clone(),
+        daily_rate: input.daily_rate,
+    }
+    .normalized()
+    .map_err(|message| CommandError::new("VALIDATION_ERROR", message))?;
+
+    let jenis_personil = input
+        .jenis_personil
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string);
+    let divisi = input
+        .divisi
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string);
+    let id_cabang = input
+        .id_cabang
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string);
+
+    let mut conn = storage::database(&state.data_dir)?;
+    let tx = conn.transaction().map_err(|_| CommandError::internal())?;
+
+    let candidates: Vec<(String, String, bool)> = {
+        let mut stmt = tx
+            .prepare(
+                r#"
+                SELECT md.id_unik,
+                       COALESCE((
+                           SELECT sc.ptkp_status FROM salary_configs sc
+                           WHERE sc.id_karyawan = md.id_unik
+                           ORDER BY sc.effective_date DESC LIMIT 1
+                       ), 'TK/0') AS latest_ptkp,
+                       EXISTS(
+                           SELECT 1 FROM salary_configs sc
+                           WHERE sc.id_karyawan = md.id_unik
+                       ) AS has_config
+                FROM master_data md
+                WHERE md.status_aktif = 'Aktif'
+                  AND (?1 IS NULL OR LOWER(COALESCE(md.jenis_personil, '')) = LOWER(?1))
+                  AND (?2 IS NULL OR md.divisi = ?2)
+                  AND (?3 IS NULL OR md.id_cabang = ?3)
+                ORDER BY md.id_unik;
+                "#,
+            )
+            .map_err(|_| CommandError::internal())?;
+        let rows = stmt
+            .query_map(params![jenis_personil, divisi, id_cabang], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, bool>(2)?,
+                ))
+            })
+            .map_err(|_| CommandError::internal())?;
+        rows.collect::<Result<_, _>>()
+            .map_err(|_| CommandError::internal())?
+    };
+
+    if candidates.is_empty() {
+        return Err(CommandError::new(
+            "VALIDATION_ERROR",
+            "Tidak ada karyawan aktif pada cakupan yang dipilih.",
+        ));
+    }
+
+    let total_candidates = candidates.len() as i64;
+    let mut total_applied = 0_i64;
+    let mut total_skipped = 0_i64;
+    let client_id = sync::ensure_client_id(&state)?;
+
+    for (id_karyawan, latest_ptkp, has_config) in &candidates {
+        if !input.overwrite_existing && *has_config {
+            total_skipped += 1;
+            continue;
+        }
+        let ptkp = if ptkp_override.is_empty() {
+            latest_ptkp.clone()
+        } else {
+            ptkp_override.clone()
+        };
+        let draft = SalaryConfig {
+            id: String::new(),
+            id_karyawan: id_karyawan.clone(),
+            rate_per_hour: input.rate_per_hour,
+            ptkp_status: ptkp,
+            effective_date: input.effective_date.clone(),
+            created_by: String::new(),
+            created_at: String::new(),
+            salary_type: input.salary_type.clone(),
+            daily_rate: input.daily_rate,
+        }
+        .normalized()
+        .map_err(|message| CommandError::new("VALIDATION_ERROR", message))?;
+        upsert_salary_config(&tx, &client_id, &draft, &operator.username)?;
+        total_applied += 1;
+    }
+
+    tx.commit().map_err(|_| CommandError::internal())?;
+    Ok(BulkSalaryConfigResult {
+        total_applied,
+        total_skipped,
+        total_candidates,
+    })
+}
+
 #[tauri::command]
 pub async fn desktop_delete_salary_config(
     state: State<'_, DesktopState>,
@@ -521,7 +663,8 @@ pub async fn desktop_get_payroll_components(
     let mut stmt = conn
         .prepare(
             r#"
-            SELECT id, name, category, calc_type, default_value, applies_to, is_active, dasar_bpjs
+            SELECT id, name, category, calc_type, default_value, applies_to, is_active, dasar_bpjs,
+                   COALESCE(basis_persen, 'BASIC')
             FROM payroll_components
             ORDER BY category, name ASC;
             "#,
@@ -539,6 +682,7 @@ pub async fn desktop_get_payroll_components(
                 applies_to: row.get(5)?,
                 is_active: row.get(6)?,
                 dasar_bpjs: row.get(7)?,
+                basis_persen: row.get(8)?,
             })
         })
         .map_err(|_| CommandError::internal())?;
@@ -566,18 +710,31 @@ pub async fn desktop_save_payroll_component(
     } else {
         draft.id.clone()
     };
-    // Cermin CHECK `dasar_bpjs IN (0, 1)` (aturan 43); potongan tidak pernah
-    // menjadi dasar BPJS.
+    // Cermin CHECK `dasar_bpjs IN (0, 1)` & `basis_persen IN ('BASIC', 'GROSS')`
+    // (aturan 43); potongan tidak menjadi dasar BPJS, dan komponen FIXED memakai BASIC.
     if !matches!(draft.dasar_bpjs, 0 | 1) {
         return Err(CommandError::new("VALIDATION_ERROR", "Penanda dasar BPJS harus 0 atau 1."));
     }
     let dasar_bpjs = if draft.category == "ALLOWANCE" { draft.dasar_bpjs } else { 0 };
+    let basis_raw = draft.basis_persen.trim().to_uppercase();
+    let basis_persen = if draft.calc_type != "PERCENTAGE" || basis_raw.is_empty() {
+        BASIS_PERSEN_BASIC
+    } else if basis_raw == BASIS_PERSEN_BASIC {
+        BASIS_PERSEN_BASIC
+    } else if basis_raw == BASIS_PERSEN_GROSS {
+        BASIS_PERSEN_GROSS
+    } else {
+        return Err(CommandError::new(
+            "VALIDATION_ERROR",
+            "Dasar persentase harus BASIC atau GROSS.",
+        ));
+    };
 
     tx.execute(
         r#"
         INSERT INTO payroll_components (
-            id, name, category, calc_type, default_value, applies_to, is_active, dasar_bpjs
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            id, name, category, calc_type, default_value, applies_to, is_active, dasar_bpjs, basis_persen
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
         ON CONFLICT(id) DO UPDATE SET
             name = excluded.name,
             category = excluded.category,
@@ -585,7 +742,8 @@ pub async fn desktop_save_payroll_component(
             default_value = excluded.default_value,
             applies_to = excluded.applies_to,
             is_active = excluded.is_active,
-            dasar_bpjs = excluded.dasar_bpjs;
+            dasar_bpjs = excluded.dasar_bpjs,
+            basis_persen = excluded.basis_persen;
         "#,
         params![
             comp_id,
@@ -595,7 +753,8 @@ pub async fn desktop_save_payroll_component(
             draft.default_value,
             draft.applies_to,
             draft.is_active,
-            dasar_bpjs
+            dasar_bpjs,
+            basis_persen
         ],
     )
     .map_err(|_| CommandError::new("SAVE_FAILED", "Gagal menyimpan komponen payroll."))?;
@@ -616,6 +775,7 @@ pub async fn desktop_save_payroll_component(
             "applies_to": draft.applies_to.clone(),
             "is_active": draft.is_active,
             "dasar_bpjs": dasar_bpjs,
+            "basis_persen": basis_persen,
         }),
         None,
     )?;
@@ -1077,6 +1237,11 @@ pub async fn desktop_get_payroll_recap(
     // Run lain di tahun pajak yang sama sampai masa ini (fase 13, §29.3).
     let pembanding = muat_pembanding(&conn, &period_start)?;
     let masa = pajak::masa(&period_start);
+    let mut holiday_entries = if !holiday_tiers.is_empty() {
+        load_holiday_work_entries(&conn, &period_start, &period_end)?
+    } else {
+        HashMap::new()
+    };
 
     let mut stmt = conn
         .prepare(&format!(
@@ -1103,7 +1268,10 @@ pub async fn desktop_get_payroll_recap(
                 COALESCE(SUM(CASE WHEN (hl.tanggal IS NOT NULL OR COALESCE(instr(COALESCE(NULLIF(TRIM(sh.hari_kerja), ''), '1,2,3,4,5,6,7'), replace(strftime('%w', ah.tanggal), '0', '7')), 1) = 0)
                     THEN COALESCE(ah.jam_kerja, 0) ELSE 0 END), 0) AS total_libur_jam_kerja_menit,
                 -- Status, tanggal keluar, dan PTKP awal tahun untuk masa pajak (v45).
-                {kolom_pajak}
+                {kolom_pajak},
+                COUNT(DISTINCT CASE WHEN ah.status_kehadiran IN ('Hadir', 'PRESENT')
+                    AND (hl.tanggal IS NOT NULL OR COALESCE(instr(COALESCE(NULLIF(TRIM(sh.hari_kerja), ''), '1,2,3,4,5,6,7'), replace(strftime('%w', ah.tanggal), '0', '7')), 1) = 0)
+                    THEN ah.tanggal END) AS hari_libur_hadir
             FROM master_data md
             LEFT JOIN salary_configs sc ON sc.id_karyawan = md.id_unik
                 AND sc.effective_date = (
@@ -1152,6 +1320,7 @@ pub async fn desktop_get_payroll_recap(
         jenis_personil: Option<String>,
         keluar_pada: Option<String>,
         ptkp_awal_tahun: String,
+        hari_libur_hadir: i64,
     }
 
     let rows = stmt
@@ -1174,6 +1343,7 @@ pub async fn desktop_get_payroll_recap(
                 jenis_personil: row.get(14)?,
                 keluar_pada: row.get(15)?,
                 ptkp_awal_tahun: row.get(16)?,
+                hari_libur_hadir: row.get(17)?,
             })
         })
         .map_err(|_| CommandError::internal())?;
@@ -1259,6 +1429,15 @@ pub async fn desktop_get_payroll_recap(
                 .unwrap_or(0);
             let net = pay.net - Decimal::from(kasbon) + Decimal::from(est_reimburse);
             let deduction = deduction + Decimal::from(kasbon);
+            let is_flat = agg.salary_type == SALARY_TYPE_FLAT_DAILY;
+            let (total_hari_kerja, total_hari_libur, holiday_dates) =
+                if is_flat || holiday_tiers.is_empty() {
+                    (days_present, 0, Vec::new())
+                } else {
+                    let libur_hari = agg.hari_libur_hadir.min(days_present).max(0);
+                    let dates = holiday_entries.remove(&agg.id_unik).unwrap_or_default();
+                    ((days_present - libur_hari).max(0), libur_hari, dates)
+                };
 
             result.push(PayrollRecapRow {
                 id_karyawan: agg.id_unik,
@@ -1301,6 +1480,12 @@ pub async fn desktop_get_payroll_recap(
                 keluar_pada: agg.keluar_pada,
                 ptkp_awal_tahun: agg.ptkp_awal_tahun,
                 pajak: serde_json::to_value(&pay.pajak).unwrap_or_default(),
+                est_workday_overtime_salary: pay.workday_overtime.to_i64().unwrap_or(0),
+                est_holiday_salary: pay.holiday_salary.to_i64().unwrap_or(0),
+                total_hari_kerja,
+                total_hari_libur,
+                holiday_dates,
+                components_breakdown: pay.components,
             });
         }
     }
@@ -1460,6 +1645,8 @@ pub async fn desktop_create_payroll_run(
             "holiday_overtime_index": holiday_index.to_f64().unwrap_or(0.0),
             "basic_salary": basic_salary.to_i64().unwrap_or(0),
             "overtime_salary": overtime_salary.to_i64().unwrap_or(0),
+            "workday_overtime_salary": pay.workday_overtime.to_i64().unwrap_or(0),
+            "holiday_salary": pay.holiday_salary.to_i64().unwrap_or(0),
             "components": components_snapshot,
             "bpjs": pay.bpjs,
             "bpjs_masa": pay.bpjs_masa,
@@ -1923,6 +2110,22 @@ pub async fn desktop_transition_payroll_status(
         ));
     }
 
+    // Kontrol empat mata: pembuat batch tidak boleh menyetujui batch sendiri.
+    if target == PayrollStatus::Approved && !can_approve_payroll_run(&created_by, &operator.username) {
+        return Err(CommandError::new(
+            "FOUR_EYES_VIOLATION",
+            "Kontrol empat mata: pembuat batch tidak dapat menyetujui batch buatannya sendiri. Minta operator lain yang berwenang untuk menyetujui.",
+        ));
+    }
+
+    let notes_text = notes.unwrap_or_default().trim().to_string();
+    if target == PayrollStatus::Rejected && notes_text.is_empty() {
+        return Err(CommandError::new(
+            "VALIDATION_ERROR",
+            "Alasan penolakan wajib diisi saat menolak batch payroll.",
+        ));
+    }
+
     // Akun pembayaran diperiksa SEBELUM status berubah: proses gaji yang
     // tercatat PAID tanpa jurnal tidak bisa diulang, karena PAID status akhir.
     let akun_bayar = id_akun_bayar.as_deref().unwrap_or(loan::AKUN_KAS);
@@ -1940,7 +2143,6 @@ pub async fn desktop_transition_payroll_status(
     .map_err(|_| CommandError::new("UPDATE_FAILED", "Gagal memperbarui status payroll."))?;
 
     let audit_id = new_payroll_id("audit");
-    let notes_text = notes.unwrap_or_default();
     tx.execute(
         r#"
         INSERT INTO payroll_audit_logs (
@@ -2081,7 +2283,8 @@ fn load_payroll_components(conn: &Connection) -> Result<Vec<PayrollComponent>, C
     let mut stmt = conn
         .prepare(
             r#"
-            SELECT id, name, category, calc_type, default_value, applies_to, is_active, dasar_bpjs
+            SELECT id, name, category, calc_type, default_value, applies_to, is_active, dasar_bpjs,
+                   COALESCE(basis_persen, 'BASIC')
             FROM payroll_components
             WHERE is_active = 1
             ORDER BY category, name ASC;
@@ -2100,11 +2303,65 @@ fn load_payroll_components(conn: &Connection) -> Result<Vec<PayrollComponent>, C
                 applies_to: row.get(5)?,
                 is_active: row.get(6)?,
                 dasar_bpjs: row.get(7)?,
+                basis_persen: row.get(8)?,
             })
         })
         .map_err(|_| CommandError::internal())?;
 
     Ok(rows.filter_map(|r| r.ok()).collect())
+}
+
+/// Rincian tanggal absensi yang masuk kategori kerja hari libur (libur resmi
+/// `tbl_hari_libur` atau di luar hari kerja shift) untuk membantu admin memahami
+/// mengapa suatu tanggal dibayar di pos upah kerja hari libur, bukan gaji pokok.
+/// Cerminan `loadHolidayWorkEntries` di `payroll-recap.ts`.
+fn load_holiday_work_entries(
+    conn: &Connection,
+    period_start: &str,
+    period_end: &str,
+) -> Result<HashMap<String, Vec<HolidayWorkEntry>>, CommandError> {
+    let mut stmt = conn
+        .prepare(
+            r#"
+            SELECT
+                ah.id_karyawan,
+                ah.tanggal,
+                SUM(COALESCE(ah.jam_kerja, 0) + COALESCE(ah.lembur, 0)) AS total_menit,
+                MAX(hl.nama_libur) AS nama_libur
+            FROM absensi_harian ah
+            LEFT JOIN tbl_hari_libur hl ON hl.tanggal = ah.tanggal AND hl.status_aktif = 1
+            LEFT JOIN tbl_shift sh ON sh.id_shift = ah.id_shift
+            WHERE ah.tanggal >= ?1 AND ah.tanggal <= ?2
+              AND (hl.tanggal IS NOT NULL OR COALESCE(instr(COALESCE(NULLIF(TRIM(sh.hari_kerja), ''), '1,2,3,4,5,6,7'), replace(strftime('%w', ah.tanggal), '0', '7')), 1) = 0)
+              AND (COALESCE(ah.jam_kerja, 0) + COALESCE(ah.lembur, 0)) > 0
+            GROUP BY ah.id_karyawan, ah.tanggal
+            ORDER BY ah.tanggal ASC;
+            "#,
+        )
+        .map_err(|_| CommandError::internal())?;
+
+    let rows = stmt
+        .query_map(params![period_start, period_end], |row| {
+            let id_karyawan: String = row.get(0)?;
+            let tanggal: String = row.get(1)?;
+            let total_menit: i64 = row.get(2)?;
+            let nama_libur: Option<String> = row.get(3)?;
+            let alasan = match nama_libur.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(nama) => format!("Hari libur: {nama}"),
+                None => "Di luar hari kerja shift".to_string(),
+            };
+            let jam = ((total_menit as f64) / 60.0 * 100.0).round() / 100.0;
+            Ok((id_karyawan, HolidayWorkEntry { tanggal, jam, alasan }))
+        })
+        .map_err(|_| CommandError::internal())?;
+
+    let mut map: HashMap<String, Vec<HolidayWorkEntry>> = HashMap::new();
+    for item in rows {
+        if let Ok((id, entry)) = item {
+            map.entry(id).or_default().push(entry);
+        }
+    }
+    Ok(map)
 }
 
 /// Tarif yang BERLAKU pada akhir periode, bukan seluruh isi tabelnya.

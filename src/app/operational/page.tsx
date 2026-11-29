@@ -542,7 +542,7 @@ export default function OperationalPage() {
 
   if (isLoading || !hydrated) {
     return (
-      <AppShell contentClassName="mx-auto w-full max-w-7xl px-4 py-6">
+      <AppShell contentClassName="w-full px-4 py-6 sm:px-6 lg:px-8">
         <div className="flex items-center justify-center p-12 text-slate-400 font-mono text-sm">
           Memuat modul operasional absensi...
         </div>
@@ -554,7 +554,7 @@ export default function OperationalPage() {
   if (!canAccessArea(user, "operational")) redirect("/forbidden");
 
   return (
-    <AppShell contentClassName="mx-auto w-full max-w-7xl gap-6 px-4 py-6 sm:px-6 lg:px-8 space-y-6">
+    <AppShell contentClassName="w-full gap-6 px-4 py-6 sm:px-6 lg:px-8 space-y-6">
       <PageHeader
         eyebrow="Operasional Absensi"
         title="Koreksi Admin, Backup & Import Manual"

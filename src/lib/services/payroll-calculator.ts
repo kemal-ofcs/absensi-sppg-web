@@ -41,6 +41,8 @@ export interface PayrollComponent {
   is_active: number;
   /** 1 = tunjangan tetap, ikut dasar BPJS (v45, Q-181 (a)). */
   dasar_bpjs: number;
+  /** Dasar persentase komponen `PERCENTAGE`: `BASIC` | `GROSS` (v48). */
+  basis_persen?: string;
 }
 
 export interface TaxRule {
@@ -109,13 +111,21 @@ export interface ComponentBreakdownEntry {
   name: string;
   category: string;
   calc_type: string;
+  basis_persen: "BASIC" | "GROSS";
+  base_amount: number;
   rate: number;
   nominal: number;
 }
 
-/** Cermin `calculate_components`; `dasarBpjs` = tunjangan bertanda tetap. */
+/**
+ * Cermin 3-tahap `calculate_components` di `payroll/engine.rs`:
+ * 1) FIXED + PERCENTAGE(BASIC)
+ * 2) ALLOWANCE PERCENTAGE(GROSS) atas grossBaseBeforeComponents + tunjangan tahap 1
+ * 3) DEDUCTION PERCENTAGE(GROSS) atas grossBaseBeforeComponents + seluruh tunjangan
+ */
 export function calculateComponents(
   basicSalary: number,
+  grossBaseBeforeComponents: number,
   components: PayrollComponent[],
   idKaryawan: string,
 ): {
@@ -124,42 +134,98 @@ export function calculateComponents(
   dasarBpjs: number;
   breakdown: ComponentBreakdownEntry[];
 } {
+  const eligible = components.filter(
+    (comp) =>
+      comp.is_active !== 0 &&
+      (comp.applies_to === "ALL" || comp.applies_to === idKaryawan),
+  );
+
   let totalAllowance = 0;
   let totalDeduction = 0;
   let dasarBpjs = 0;
-  const breakdown: ComponentBreakdownEntry[] = [];
+  const results: Array<ComponentBreakdownEntry | null> = new Array(
+    eligible.length,
+  ).fill(null);
 
-  for (const comp of components) {
-    if (comp.is_active === 0) continue;
-    if (comp.applies_to !== "ALL" && comp.applies_to !== idKaryawan) continue;
+  const isGrossPct = (comp: PayrollComponent) =>
+    comp.calc_type === "PERCENTAGE" &&
+    (comp.basis_persen ?? "BASIC").toUpperCase() === "GROSS";
 
-    const nominal =
-      comp.calc_type === "PERCENTAGE"
-        ? roundMoney(basicSalary * (comp.default_value / 100))
-        : roundMoney(comp.default_value);
-
+  // Tahap 1: FIXED + PERCENTAGE(BASIC)
+  for (let i = 0; i < eligible.length; i += 1) {
+    const comp = eligible[i];
+    if (isGrossPct(comp)) continue;
+    const isPct = comp.calc_type === "PERCENTAGE";
+    const baseAmount = isPct ? basicSalary : 0;
+    const nominal = isPct
+      ? roundMoney(basicSalary * (comp.default_value / 100))
+      : roundMoney(comp.default_value);
     if (comp.category === "ALLOWANCE") {
       totalAllowance += nominal;
       if (comp.dasar_bpjs === 1) dasarBpjs += nominal;
     } else {
       totalDeduction += nominal;
     }
-
-    breakdown.push({
+    results[i] = {
       id: comp.id,
       name: comp.name,
       category: comp.category,
       calc_type: comp.calc_type,
+      basis_persen: "BASIC",
+      base_amount: baseAmount,
       rate: comp.default_value,
       nominal,
-    });
+    };
+  }
+
+  // Tahap 2: ALLOWANCE PERCENTAGE(GROSS)
+  const grossForAllowance = grossBaseBeforeComponents + totalAllowance;
+  let stage2Allowance = 0;
+  for (let i = 0; i < eligible.length; i += 1) {
+    const comp = eligible[i];
+    if (!isGrossPct(comp) || comp.category !== "ALLOWANCE") continue;
+    const nominal = roundMoney(grossForAllowance * (comp.default_value / 100));
+    stage2Allowance += nominal;
+    if (comp.dasar_bpjs === 1) dasarBpjs += nominal;
+    results[i] = {
+      id: comp.id,
+      name: comp.name,
+      category: comp.category,
+      calc_type: comp.calc_type,
+      basis_persen: "GROSS",
+      base_amount: grossForAllowance,
+      rate: comp.default_value,
+      nominal,
+    };
+  }
+  totalAllowance += stage2Allowance;
+
+  // Tahap 3: DEDUCTION PERCENTAGE(GROSS)
+  const grossForDeduction = grossBaseBeforeComponents + totalAllowance;
+  for (let i = 0; i < eligible.length; i += 1) {
+    const comp = eligible[i];
+    if (!isGrossPct(comp) || comp.category === "ALLOWANCE") continue;
+    const nominal = roundMoney(grossForDeduction * (comp.default_value / 100));
+    totalDeduction += nominal;
+    results[i] = {
+      id: comp.id,
+      name: comp.name,
+      category: comp.category,
+      calc_type: comp.calc_type,
+      basis_persen: "GROSS",
+      base_amount: grossForDeduction,
+      rate: comp.default_value,
+      nominal,
+    };
   }
 
   return {
     allowance: totalAllowance,
     deduction: totalDeduction,
     dasarBpjs,
-    breakdown,
+    breakdown: results.filter(
+      (entry): entry is ComponentBreakdownEntry => entry !== null,
+    ),
   };
 }
 
@@ -209,6 +275,8 @@ export interface EmployeePay {
   holidayIndex: number;
   basic: number;
   overtime: number;
+  workdayOvertime: number;
+  holidaySalary: number;
   allowance: number;
   deduction: number;
   gross: number;
@@ -241,6 +309,8 @@ export function calculateEmployeePay(
   let holidayIndex = 0;
   let basic: number;
   let overtime = 0;
+  let workdayOvertime = 0;
+  let holidaySalary = 0;
   let hasilKomponen: ReturnType<typeof calculateComponents>;
   if (flat) {
     // Upah harian tetap: durasi kerja dan lembur tidak ikut. Hanya komponen
@@ -248,6 +318,7 @@ export function calculateEmployeePay(
     // skema per jam. Hasil kalinya bilangan bulat eksak.
     basic = Math.max(0, input.daysPresent) * Math.max(0, input.dailyRate);
     hasilKomponen = calculateComponents(
+      basic,
       basic,
       rules.components.filter((comp) => comp.applies_to === input.idKaryawan),
       input.idKaryawan,
@@ -271,8 +342,14 @@ export function calculateEmployeePay(
     // dan perkaliannya menjadi eksak.
     const indeksRatusan = Math.round((overtimeIndex + holidayIndex) * 100);
     overtime = roundMoney((indeksRatusan * input.ratePerHour) / 100);
+    const holidayRaw = roundMoney(
+      (Math.round(holidayIndex * 100) * input.ratePerHour) / 100,
+    );
+    holidaySalary = Math.max(0, Math.min(overtime, holidayRaw));
+    workdayOvertime = Math.max(0, overtime - holidaySalary);
     hasilKomponen = calculateComponents(
       basic,
+      basic + overtime,
       rules.components,
       input.idKaryawan,
     );
@@ -340,6 +417,8 @@ export function calculateEmployeePay(
     holidayIndex,
     basic,
     overtime,
+    workdayOvertime,
+    holidaySalary,
     allowance,
     deduction,
     gross,

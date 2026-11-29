@@ -304,7 +304,8 @@ pub fn initialize(path: &Path) -> Result<(), String> {
         id_divisi TEXT,
         id_jabatan TEXT,
         id_atasan TEXT,
-        id_keluar TEXT
+        id_keluar TEXT,
+        created_at TEXT
       );
       CREATE TABLE IF NOT EXISTS id_card (
         id_card_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -636,7 +637,8 @@ pub fn initialize(path: &Path) -> Result<(), String> {
         applies_to TEXT NOT NULL DEFAULT 'ALL',
         is_active INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
         created_at TEXT NOT NULL DEFAULT (datetime('now')),
-        dasar_bpjs INTEGER NOT NULL DEFAULT 0 CHECK (dasar_bpjs IN (0, 1))
+        dasar_bpjs INTEGER NOT NULL DEFAULT 0 CHECK (dasar_bpjs IN (0, 1)),
+        basis_persen TEXT NOT NULL DEFAULT 'BASIC' CHECK (basis_persen IN ('BASIC', 'GROSS'))
       );
       CREATE TABLE IF NOT EXISTS tax_rules (
         id TEXT PRIMARY KEY,
@@ -1573,6 +1575,16 @@ pub fn initialize(path: &Path) -> Result<(), String> {
             "payroll_components",
             "dasar_bpjs",
             "ALTER TABLE payroll_components ADD COLUMN dasar_bpjs INTEGER NOT NULL DEFAULT 0 CHECK (dasar_bpjs IN (0, 1));",
+        ),
+        (
+            "payroll_components",
+            "basis_persen",
+            "ALTER TABLE payroll_components ADD COLUMN basis_persen TEXT NOT NULL DEFAULT 'BASIC' CHECK (basis_persen IN ('BASIC', 'GROSS'));",
+        ),
+        (
+            "master_data",
+            "created_at",
+            "ALTER TABLE master_data ADD COLUMN created_at TEXT;",
         ),
     ] {
         ensure_column(&connection, table, column, sql)?;

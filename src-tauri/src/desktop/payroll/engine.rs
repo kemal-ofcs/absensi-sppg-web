@@ -49,6 +49,8 @@ pub struct EmployeePay {
     pub holiday_index: Decimal,
     pub basic: Decimal,
     pub overtime: Decimal,
+    pub workday_overtime: Decimal,
+    pub holiday_salary: Decimal,
     pub allowance: Decimal,
     pub deduction: Decimal,
     pub gross: Decimal,
@@ -88,37 +90,75 @@ impl PayrollCalculator {
     /// yang sama dan, di masa terakhir, setahun ikut diperhitungkan.
     pub fn calculate_employee_pay(input: &PayInput, rules: &PayRules) -> EmployeePay {
         let flat = input.salary_type == SALARY_TYPE_FLAT_DAILY;
-        let (overtime_index, holiday_index, basic, overtime, allowance, deduction, dasar_tunjangan, components) =
-            if flat {
-                // Upah harian tetap: durasi kerja dan lembur tidak ikut. Hanya
-                // komponen milik karyawan ini sendiri yang berlaku; komponen
-                // 'ALL' dirancang untuk skema per jam.
-                let basic = Decimal::from(input.days_present.max(0))
-                    * Decimal::from(input.daily_rate.max(0));
-                let personal: Vec<PayrollComponent> = rules
-                    .components
-                    .iter()
-                    .filter(|comp| comp.applies_to == input.id_karyawan)
-                    .cloned()
-                    .collect();
-                let (allowance, deduction, dasar, components) =
-                    Self::calculate_components(basic, &personal, input.id_karyawan);
-                (Decimal::ZERO, Decimal::ZERO, basic, Decimal::ZERO, allowance, deduction, dasar, components)
-            } else {
-                let ot_hours = Decimal::from(input.overtime_minutes) / Decimal::from(60);
-                let holiday_hours = Decimal::from(input.holiday_minutes) / Decimal::from(60);
-                // Dua indeks, dua jenjang: jam lembur hari biasa memakai HARI_KERJA,
-                // seluruh jam pada tanggal libur memakai HARI_LIBUR. Keduanya
-                // dijumlahkan lalu dikalikan rate per jam SEKALI.
-                let overtime_index = Self::calculate_overtime_index(ot_hours, rules.overtime_tiers);
-                let holiday_index = Self::calculate_overtime_index(holiday_hours, rules.holiday_tiers);
-                let basic = Self::wage_from_minutes(input.regular_minutes, input.rate_per_hour);
-                let overtime = ((overtime_index + holiday_index) * Decimal::from(input.rate_per_hour))
-                    .round_dp_with_strategy(0, RoundingStrategy::MidpointAwayFromZero);
-                let (allowance, deduction, dasar, components) =
-                    Self::calculate_components(basic, rules.components, input.id_karyawan);
-                (overtime_index, holiday_index, basic, overtime, allowance, deduction, dasar, components)
-            };
+        let (
+            overtime_index,
+            holiday_index,
+            basic,
+            overtime,
+            workday_overtime,
+            holiday_salary,
+            allowance,
+            deduction,
+            dasar_tunjangan,
+            components,
+        ) = if flat {
+            // Upah harian tetap: durasi kerja dan lembur tidak ikut. Hanya
+            // komponen milik karyawan ini sendiri yang berlaku; komponen
+            // 'ALL' dirancang untuk skema per jam.
+            let basic = Decimal::from(input.days_present.max(0))
+                * Decimal::from(input.daily_rate.max(0));
+            let personal: Vec<PayrollComponent> = rules
+                .components
+                .iter()
+                .filter(|comp| comp.applies_to == input.id_karyawan)
+                .cloned()
+                .collect();
+            let (allowance, deduction, dasar, components) =
+                Self::calculate_components(basic, basic, &personal, input.id_karyawan);
+            (
+                Decimal::ZERO,
+                Decimal::ZERO,
+                basic,
+                Decimal::ZERO,
+                Decimal::ZERO,
+                Decimal::ZERO,
+                allowance,
+                deduction,
+                dasar,
+                components,
+            )
+        } else {
+            let ot_hours = Decimal::from(input.overtime_minutes) / Decimal::from(60);
+            let holiday_hours = Decimal::from(input.holiday_minutes) / Decimal::from(60);
+            // Dua indeks, dua jenjang: jam lembur hari biasa memakai HARI_KERJA,
+            // seluruh jam pada tanggal libur memakai HARI_LIBUR. Keduanya
+            // dijumlahkan lalu dikalikan rate per jam SEKALI agar pembulatan
+            // total upah lembur tetap identik; pecahan hari kerja vs hari libur
+            // dijaga agar selalu berjumlah sama persis dengan `overtime`.
+            let overtime_index = Self::calculate_overtime_index(ot_hours, rules.overtime_tiers);
+            let holiday_index = Self::calculate_overtime_index(holiday_hours, rules.holiday_tiers);
+            let basic = Self::wage_from_minutes(input.regular_minutes, input.rate_per_hour);
+            let overtime = ((overtime_index + holiday_index) * Decimal::from(input.rate_per_hour))
+                .round_dp_with_strategy(0, RoundingStrategy::MidpointAwayFromZero);
+            let holiday_raw = (holiday_index * Decimal::from(input.rate_per_hour))
+                .round_dp_with_strategy(0, RoundingStrategy::MidpointAwayFromZero);
+            let holiday_salary = holiday_raw.min(overtime).max(Decimal::ZERO);
+            let workday_overtime = (overtime - holiday_salary).max(Decimal::ZERO);
+            let (allowance, deduction, dasar, components) =
+                Self::calculate_components(basic, basic + overtime, rules.components, input.id_karyawan);
+            (
+                overtime_index,
+                holiday_index,
+                basic,
+                overtime,
+                workday_overtime,
+                holiday_salary,
+                allowance,
+                deduction,
+                dasar,
+                components,
+            )
+        };
         let gross = basic + overtime + allowance;
         let gross_i64 = gross.to_i64().unwrap_or(0);
         let konteks = &input.pajak;
@@ -186,6 +226,8 @@ impl PayrollCalculator {
             holiday_index,
             basic,
             overtime,
+            workday_overtime,
+            holiday_salary,
             allowance,
             deduction,
             gross,
@@ -297,18 +339,19 @@ impl PayrollCalculator {
         total_index.round_dp_with_strategy(2, RoundingStrategy::MidpointAwayFromZero)
     }
 
-    /// Menghitung tunjangan dan potongan dinamis. Nilai ketiga = jumlah
-    /// tunjangan bertanda `dasar_bpjs` (tunjangan tetap, Q-181 (a)).
+    /// Menghitung tunjangan dan potongan dinamis dalam 3 tahap:
+    /// 1) Komponen `FIXED` & `PERCENTAGE` berdasar `BASIC` (gaji pokok).
+    /// 2) Tunjangan `PERCENTAGE` berdasar `GROSS` (gaji pokok + lembur/libur + tunjangan tahap 1).
+    /// 3) Potongan `PERCENTAGE` berdasar `GROSS` (total bruto termasuk seluruh tunjangan).
+    /// Nilai ketiga = jumlah tunjangan bertanda `dasar_bpjs` (tunjangan tetap, Q-181 (a)).
+    /// Cerminan `calculateComponents` di `payroll-calculator.ts`.
     pub fn calculate_components(
         basic_salary: Decimal,
+        gross_base_before_components: Decimal,
         components: &[PayrollComponent],
         id_karyawan: &str,
     ) -> (Decimal, Decimal, Decimal, Vec<serde_json::Value>) {
-        let mut total_allowance = Decimal::ZERO;
-        let mut total_deduction = Decimal::ZERO;
-        let mut dasar_bpjs = Decimal::ZERO;
-        let mut breakdown = Vec::new();
-
+        let mut eligible: Vec<&PayrollComponent> = Vec::new();
         for comp in components {
             if comp.is_active == 0 {
                 continue;
@@ -316,15 +359,43 @@ impl PayrollCalculator {
             if comp.applies_to != "ALL" && comp.applies_to != id_karyawan {
                 continue;
             }
+            eligible.push(comp);
+        }
 
+        let mut total_allowance = Decimal::ZERO;
+        let mut total_deduction = Decimal::ZERO;
+        let mut dasar_bpjs = Decimal::ZERO;
+        let mut results: Vec<Option<serde_json::Value>> = vec![None; eligible.len()];
+
+        let make_item = |comp: &PayrollComponent, basis: &str, base_amount: Decimal, nominal: Decimal| {
+            json!({
+                "id": comp.id,
+                "name": comp.name,
+                "category": comp.category,
+                "calc_type": comp.calc_type,
+                "basis_persen": basis,
+                "base_amount": base_amount.to_i64().unwrap_or(0),
+                "rate": comp.default_value,
+                "nominal": nominal.to_i64().unwrap_or(0)
+            })
+        };
+
+        // Tahap 1: FIXED + PERCENTAGE(BASIC)
+        for (idx, comp) in eligible.iter().enumerate() {
+            let is_gross_pct = comp.calc_type == "PERCENTAGE"
+                && comp.basis_persen.eq_ignore_ascii_case("GROSS");
+            if is_gross_pct {
+                continue;
+            }
             let default_val = exact_decimal(comp.default_value).unwrap_or(Decimal::ZERO);
-            let nominal = if comp.calc_type == "PERCENTAGE" {
-                (basic_salary * (default_val / Decimal::from(100)))
-                    .round_dp_with_strategy(0, RoundingStrategy::MidpointAwayFromZero)
+            let (nominal, base_amount) = if comp.calc_type == "PERCENTAGE" {
+                let n = (basic_salary * (default_val / Decimal::from(100)))
+                    .round_dp_with_strategy(0, RoundingStrategy::MidpointAwayFromZero);
+                (n, basic_salary)
             } else {
-                default_val.round_dp_with_strategy(0, RoundingStrategy::MidpointAwayFromZero)
+                let n = default_val.round_dp_with_strategy(0, RoundingStrategy::MidpointAwayFromZero);
+                (n, Decimal::ZERO)
             };
-
             if comp.category == "ALLOWANCE" {
                 total_allowance += nominal;
                 if comp.dasar_bpjs == 1 {
@@ -333,17 +404,45 @@ impl PayrollCalculator {
             } else {
                 total_deduction += nominal;
             }
-
-            breakdown.push(json!({
-                "id": comp.id,
-                "name": comp.name,
-                "category": comp.category,
-                "calc_type": comp.calc_type,
-                "rate": comp.default_value,
-                "nominal": nominal.to_i64().unwrap_or(0)
-            }));
+            results[idx] = Some(make_item(comp, "BASIC", base_amount, nominal));
         }
 
+        // Tahap 2: ALLOWANCE PERCENTAGE(GROSS)
+        let gross_for_allowance = gross_base_before_components + total_allowance;
+        let mut stage2_allowance = Decimal::ZERO;
+        for (idx, comp) in eligible.iter().enumerate() {
+            let is_gross_pct = comp.calc_type == "PERCENTAGE"
+                && comp.basis_persen.eq_ignore_ascii_case("GROSS");
+            if !is_gross_pct || comp.category != "ALLOWANCE" {
+                continue;
+            }
+            let default_val = exact_decimal(comp.default_value).unwrap_or(Decimal::ZERO);
+            let nominal = (gross_for_allowance * (default_val / Decimal::from(100)))
+                .round_dp_with_strategy(0, RoundingStrategy::MidpointAwayFromZero);
+            stage2_allowance += nominal;
+            if comp.dasar_bpjs == 1 {
+                dasar_bpjs += nominal;
+            }
+            results[idx] = Some(make_item(comp, "GROSS", gross_for_allowance, nominal));
+        }
+        total_allowance += stage2_allowance;
+
+        // Tahap 3: DEDUCTION PERCENTAGE(GROSS)
+        let gross_for_deduction = gross_base_before_components + total_allowance;
+        for (idx, comp) in eligible.iter().enumerate() {
+            let is_gross_pct = comp.calc_type == "PERCENTAGE"
+                && comp.basis_persen.eq_ignore_ascii_case("GROSS");
+            if !is_gross_pct || comp.category == "ALLOWANCE" {
+                continue;
+            }
+            let default_val = exact_decimal(comp.default_value).unwrap_or(Decimal::ZERO);
+            let nominal = (gross_for_deduction * (default_val / Decimal::from(100)))
+                .round_dp_with_strategy(0, RoundingStrategy::MidpointAwayFromZero);
+            total_deduction += nominal;
+            results[idx] = Some(make_item(comp, "GROSS", gross_for_deduction, nominal));
+        }
+
+        let breakdown = results.into_iter().flatten().collect();
         (total_allowance, total_deduction, dasar_bpjs, breakdown)
     }
 }
@@ -441,6 +540,7 @@ mod tests {
             applies_to: applies_to.to_string(),
             is_active: 1,
             dasar_bpjs: 0,
+            basis_persen: "BASIC".to_string(),
         }
     }
 
@@ -578,5 +678,141 @@ mod tests {
             PayrollCalculator::apply_holiday_fallback(0, 0, 0, 0, false),
             (0, 0, 0)
         );
+    }
+
+    // Vektor kembar `payroll-calculator.test.ts`.
+    #[test]
+    fn komponen_persentase_basis_basic_vs_gross_tiga_tahap() {
+        use super::super::models::{
+            can_approve_payroll_run, OvertimeTierRule, BASIS_PERSEN_BASIC, BASIS_PERSEN_GROSS,
+        };
+
+        let holiday_tiers = vec![OvertimeTierRule {
+            id: "hl-1".to_string(),
+            rule_type: "HARI_LIBUR".to_string(),
+            tier_order: 1,
+            hour_start: 0.0,
+            hour_end: Some(8.0),
+            multiplier: 2.0,
+            is_active: 1,
+        }];
+        let mut allow_basic = komponen("allow-basic", "ALLOWANCE", 10.0, "ALL");
+        allow_basic.calc_type = "PERCENTAGE".to_string();
+        allow_basic.basis_persen = BASIS_PERSEN_BASIC.to_string();
+
+        let mut ded_basic = komponen("ded-basic", "DEDUCTION", 5.0, "ALL");
+        ded_basic.calc_type = "PERCENTAGE".to_string();
+        ded_basic.basis_persen = BASIS_PERSEN_BASIC.to_string();
+
+        let mut allow_gross = komponen("allow-gross", "ALLOWANCE", 10.0, "ALL");
+        allow_gross.calc_type = "PERCENTAGE".to_string();
+        allow_gross.basis_persen = BASIS_PERSEN_GROSS.to_string();
+
+        let mut ded_gross = komponen("ded-gross", "DEDUCTION", 5.0, "ALL");
+        ded_gross.calc_type = "PERCENTAGE".to_string();
+        ded_gross.basis_persen = BASIS_PERSEN_GROSS.to_string();
+
+        let components = vec![allow_basic, ded_basic, allow_gross, ded_gross];
+        let pembanding = Pembanding::default();
+        let rules = PayRules {
+            overtime_tiers: &[],
+            holiday_tiers: &holiday_tiers,
+            components: &components,
+            tax_rules: &[],
+            bpjs_rules: &[],
+        };
+        let pay = PayrollCalculator::calculate_employee_pay(
+            &PayInput {
+                id_karyawan: "K001",
+                salary_type: "HOURLY",
+                rate_per_hour: 10_000,
+                daily_rate: 0,
+                days_present: 1,
+                regular_minutes: 0,
+                overtime_minutes: 0,
+                holiday_minutes: 480,
+                pajak: konteks(&pembanding),
+            },
+            &rules,
+        );
+
+        assert_eq!(pay.basic, Decimal::ZERO);
+        assert_eq!(pay.workday_overtime, Decimal::ZERO);
+        assert_eq!(pay.holiday_salary, Decimal::from(160_000));
+        assert_eq!(pay.overtime, Decimal::from(160_000));
+        assert_eq!(pay.allowance, Decimal::from(16_000));
+        assert_eq!(pay.gross, Decimal::from(176_000));
+        assert_eq!(pay.deduction, Decimal::from(8_800));
+        assert_eq!(pay.net, Decimal::from(167_200));
+        assert_eq!(pay.components.len(), 4);
+        assert_eq!(
+            pay.components
+                .iter()
+                .find(|c| c["id"] == "ded-basic")
+                .unwrap()["nominal"],
+            0
+        );
+        let dg = pay
+            .components
+            .iter()
+            .find(|c| c["id"] == "ded-gross")
+            .unwrap();
+        assert_eq!(dg["nominal"], 8_800);
+        assert_eq!(dg["basis_persen"], BASIS_PERSEN_GROSS);
+
+        // Lembur hari kerja dan hari libur terpisah dengan jumlah identik.
+        let overtime_tiers = vec![
+            OvertimeTierRule {
+                id: "hk-1".to_string(),
+                rule_type: "HARI_KERJA".to_string(),
+                tier_order: 1,
+                hour_start: 0.0,
+                hour_end: Some(1.0),
+                multiplier: 1.5,
+                is_active: 1,
+            },
+            OvertimeTierRule {
+                id: "hk-2".to_string(),
+                rule_type: "HARI_KERJA".to_string(),
+                tier_order: 2,
+                hour_start: 1.0,
+                hour_end: None,
+                multiplier: 2.0,
+                is_active: 1,
+            },
+        ];
+        let rules_campur = PayRules {
+            overtime_tiers: &overtime_tiers,
+            holiday_tiers: &holiday_tiers,
+            components: &[],
+            tax_rules: &[],
+            bpjs_rules: &[],
+        };
+        let pay_campur = PayrollCalculator::calculate_employee_pay(
+            &PayInput {
+                id_karyawan: "K001",
+                salary_type: "HOURLY",
+                rate_per_hour: 18_750,
+                daily_rate: 0,
+                days_present: 2,
+                regular_minutes: 480,
+                overtime_minutes: 120,
+                holiday_minutes: 480,
+                pajak: konteks(&pembanding),
+            },
+            &rules_campur,
+        );
+        assert_eq!(pay_campur.workday_overtime, Decimal::from(65_625));
+        assert_eq!(pay_campur.holiday_salary, Decimal::from(300_000));
+        assert_eq!(
+            pay_campur.workday_overtime + pay_campur.holiday_salary,
+            pay_campur.overtime
+        );
+
+        // Kontrol empat mata `can_approve_payroll_run`.
+        assert!(can_approve_payroll_run("admin", "direktur"));
+        assert!(!can_approve_payroll_run("admin", "admin"));
+        assert!(!can_approve_payroll_run("Admin", " admin "));
+        assert!(can_approve_payroll_run("", "admin"));
     }
 }

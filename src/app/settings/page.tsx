@@ -1204,7 +1204,7 @@ export default function SettingsPage() {
   };
 
   return (
-    <AppShell contentClassName="mx-auto w-full max-w-7xl gap-7 px-4 py-6 sm:px-6 lg:px-8 lg:py-9">
+    <AppShell contentClassName="w-full gap-7 px-4 py-6 sm:px-6 lg:px-8 lg:py-9">
       <PageHeader
         eyebrow="Identitas & preferensi aplikasi"
         title="Pengaturan aplikasi"

@@ -11,6 +11,10 @@ interface EmployeeFilter {
   search?: string;
   divisi?: string;
   status_aktif?: string;
+  id_cabang?: string;
+  jenis_personil?: string;
+  id_shift?: number;
+  status_backup?: string;
 }
 
 function kickDesktopSync() {

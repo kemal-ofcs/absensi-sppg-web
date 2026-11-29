@@ -12,6 +12,7 @@ import { MemuatHalaman } from "@/components/ui/MemuatHalaman";
 import { Modal } from "@/components/ui/Modal";
 import { PageHeader } from "@/components/ui/PageHeader";
 import { hasPermission } from "@/lib/auth/access";
+import { labelTaxCategory } from "@/lib/constants/payroll";
 import { useAuth } from "@/lib/context/AuthContext";
 import {
   deleteTaxRule,
@@ -152,7 +153,10 @@ export default function TaxRulesPage() {
     e.preventDefault();
     if (!editingRule) return;
     const lanjut = await konfirmasiData([
-      { label: "Kategori", nilai: editingRule.category },
+      {
+        label: "Kategori",
+        nilai: labelTaxCategory(editingRule.category ?? ""),
+      },
       {
         label: "Batas bawah",
         nilai: IDR.format(Number(editingRule.bracket_min ?? 0)),
@@ -200,7 +204,7 @@ export default function TaxRulesPage() {
   const currentCategoryRules = rules.filter((r) => r.category === activeTab);
 
   return (
-    <AppShell contentClassName="mx-auto w-full max-w-7xl space-y-6 px-4 py-6 sm:px-6 md:py-8 lg:px-8">
+    <AppShell contentClassName="w-full space-y-6 px-4 py-6 sm:px-6 md:py-8 lg:px-8">
       <div className="space-y-6">
         <PageHeader
           eyebrow="Konfigurasi Pajak"
@@ -328,7 +332,9 @@ export default function TaxRulesPage() {
             <div>
               <h2 className="text-base font-bold text-slate-200">
                 Daftar Lapisan Tarif:{" "}
-                <span className="text-sky-400 font-mono">{activeTab}</span>
+                <span className="text-sky-400">
+                  {labelTaxCategory(activeTab)}
+                </span>
               </h2>
               <p className="text-xs text-slate-400 mt-1">
                 Penghasilan bruto bulanan dipetakan ke lapisan tarif yang
@@ -338,10 +344,10 @@ export default function TaxRulesPage() {
             <button
               type="button"
               onClick={() => handleOpenAdd(activeTab)}
-              className="px-3.5 py-1.5 text-xs font-semibold rounded-lg bg-sky-600 hover:bg-sky-500 text-white transition flex items-center gap-1.5 shadow-sm"
+              className="px-3.5 py-1.5 text-xs font-semibold rounded-lg bg-sky-600 hover:bg-sky-500 text-on-accent transition flex items-center gap-1.5 shadow-sm"
             >
               <Icon name="plus" className="w-3.5 h-3.5" />
-              Tambah Lapisan {activeTab}
+              Tambah Lapisan {labelTaxCategory(activeTab)}
             </button>
           </div>
 
@@ -408,7 +414,7 @@ export default function TaxRulesPage() {
                             onClick={() =>
                               handleDelete(
                                 r.id,
-                                `${r.category} Lapis ${idx + 1} (${r.rate_percentage}%)`,
+                                `${labelTaxCategory(r.category)} Lapis ${idx + 1} (${r.rate_percentage}%)`,
                               )
                             }
                             className="px-2.5 py-1 text-xs bg-rose-950/40 hover:bg-rose-900/60 text-rose-300 rounded-lg border border-rose-800/40 transition"
