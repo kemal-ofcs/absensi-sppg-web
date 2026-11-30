@@ -9,7 +9,10 @@ import {
   readJsonBody,
   toApiErrorResponse,
 } from "@/lib/server/http/api-response";
-import { assertSameOriginMutation } from "@/lib/server/http/request-security";
+import {
+  aksesPublik,
+  assertSameOriginMutation,
+} from "@/lib/server/http/request-security";
 import { recordOperationalChange } from "@/lib/server/operational/change-log";
 import {
   getAppDisplayName,
@@ -28,6 +31,7 @@ async function prepare(request: NextRequest) {
 // Baca sengaja tanpa sesi, sama dengan `desktop_get_app_display_name`: nama
 // aplikasi tampil di layar login. Mengubahnya (PUT) tetap butuh izin.
 export async function POST(request: NextRequest) {
+  aksesPublik("nama aplikasi tampil di layar login");
   try {
     assertSameOriginMutation(request);
     await ensureServerDatabaseInitialized();

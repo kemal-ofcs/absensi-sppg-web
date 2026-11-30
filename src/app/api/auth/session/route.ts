@@ -4,7 +4,10 @@ import {
   WEB_SESSION_COOKIE,
 } from "@/lib/auth/web-session";
 import { readWebSession, revokeWebSession } from "@/lib/server/auth/session";
-import { isSameOriginMutation } from "@/lib/server/http/request-security";
+import {
+  aksesPublik,
+  isSameOriginMutation,
+} from "@/lib/server/http/request-security";
 
 export const runtime = "nodejs";
 
@@ -16,6 +19,7 @@ function noStoreJson(body: unknown, status = 200) {
 }
 
 export async function POST(request: NextRequest) {
+  aksesPublik("layar login menanyakan apakah sudah ada sesi");
   if (!isSameOriginMutation(request)) {
     return noStoreJson(
       { sukses: false, pesan: "Origin tidak diizinkan." },
@@ -33,6 +37,7 @@ export async function POST(request: NextRequest) {
 }
 
 export async function DELETE(request: NextRequest) {
+  aksesPublik("logout tanpa sesi tetap sah");
   if (!isSameOriginMutation(request)) {
     return noStoreJson(
       { sukses: false, pesan: "Origin tidak diizinkan." },

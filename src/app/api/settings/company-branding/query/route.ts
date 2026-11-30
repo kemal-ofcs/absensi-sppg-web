@@ -4,7 +4,10 @@ import {
   noStoreJson,
   toApiErrorResponse,
 } from "@/lib/server/http/api-response";
-import { assertSameOriginMutation } from "@/lib/server/http/request-security";
+import {
+  aksesPublik,
+  assertSameOriginMutation,
+} from "@/lib/server/http/request-security";
 import { getCompanyBranding } from "@/lib/services/company-profile";
 
 export const runtime = "nodejs";
@@ -12,6 +15,7 @@ export const runtime = "nodejs";
 // Sengaja tanpa sesi: nama dan logo memang tampil di layar login. Jangan
 // tambahkan kolom profil lain ke sini.
 export async function POST(request: NextRequest) {
+  aksesPublik("branding tampil di layar login");
   try {
     assertSameOriginMutation(request);
     await ensureServerDatabaseInitialized();

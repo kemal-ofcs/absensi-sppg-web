@@ -5,7 +5,9 @@ import {
   idTunda,
   isValidPeriode,
   komponenKasbon,
+  PESAN_KASBON_SENDIRI,
   type PinjamanDraft,
+  pemutusKasbonDitolak,
   periksaPotonganPayroll,
   pinjamanDraftSchema,
   potongKasbon,
@@ -31,6 +33,45 @@ describe("periode dan id", () => {
     expect(idTunda("pjm-1", "2026-11")).toBe("tunda-pjm-1-2026-11");
     expect(idAngsuranGaji("PR-1-K01", "pjm-1")).toBe("ang-PR-1-K01-pjm-1");
   });
+});
+
+// Vektor kembar `pemutus_kasbon_ditolak_kembar` di `loan.rs` (temuan T-33).
+describe("pemutusKasbonDitolak", () => {
+  const kasus: Array<
+    [string, string, string | null, boolean, string, string, boolean]
+  > = [
+    // aksi, pemutus, idKaryawanPemutus, superadmin, diajukanOleh, peminjam, ditolak
+    ["setujui", "bendahara", "K1", false, "admin", "K2", false],
+    ["setujui", "bendahara", "K1", false, "bendahara", "K2", true],
+    ["setujui", "bendahara", "K1", false, "admin", "K1", true],
+    ["setujui", "bendahara", null, false, "admin", "K1", false],
+    ["setujui", "BENDAHARA", "K1", false, " bendahara ", "K2", true],
+    ["setujui", "bendahara", "K1", true, "bendahara", "K1", false],
+    ["tolak", "bendahara", "K1", false, "bendahara", "K1", false],
+    ["setujui", "bendahara", "  ", false, "admin", "  ", false],
+  ];
+  for (const [
+    aksi,
+    pemutus,
+    idK,
+    superadmin,
+    oleh,
+    peminjam,
+    ditolak,
+  ] of kasus) {
+    test(`${aksi} ${pemutus}/${idK}/${superadmin} atas ${oleh}/${peminjam}`, () => {
+      expect(
+        pemutusKasbonDitolak({
+          aksi,
+          pemutus,
+          pemutusIdKaryawan: idK,
+          superadmin,
+          diajukanOleh: oleh,
+          idKaryawanPinjaman: peminjam,
+        }),
+      ).toBe(ditolak ? PESAN_KASBON_SENDIRI : null);
+    });
+  }
 });
 
 describe("validatePinjaman", () => {

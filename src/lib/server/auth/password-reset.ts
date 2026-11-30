@@ -38,7 +38,7 @@ const MAX_PHOTO_BASE64_LENGTH = 900_000;
 export class PasswordResetError extends Error {
   constructor(
     message: string,
-    readonly status: 400 | 404 | 409 | 429 = 400,
+    readonly status: 400 | 403 | 404 | 409 | 429 = 400,
   ) {
     super(message);
     this.name = "PasswordResetError";
@@ -443,6 +443,41 @@ export interface ResetApprovalResult {
 }
 
 /**
+ * Siapa yang boleh menyetujui pemulihan (temuan T-24). Tanpa ini pemegang
+ * `password_reset.approve` bisa mengajukan "Lupa Password" atas nama akun lain
+ * (termasuk Superadmin) dengan wajahnya sendiri, menyetujuinya, lalu menerima
+ * tokennya. Kembar `reset_approval_rejection` di `turso.rs`, diuji dengan
+ * vektor yang sama.
+ */
+export function resetApprovalRejection(input: {
+  actorId: number;
+  actorIsSuperadmin: boolean;
+  targetOperatorId: number | null;
+  targetIsSuperadmin: boolean;
+  /** Hasil `RESET_TARGET_IZIN_LEBIH_SQL`: target punya izin yang tidak dimiliki aktor. */
+  targetHasExtraPermission: boolean;
+}): string | null {
+  if (input.targetOperatorId === input.actorId) {
+    return "Pengajuan untuk akun Anda sendiri harus disetujui peninjau lain.";
+  }
+  if (input.targetIsSuperadmin && !input.actorIsSuperadmin) {
+    return "Hanya Superadmin yang boleh menyetujui pemulihan akun Superadmin.";
+  }
+  if (input.targetHasExtraPermission && !input.actorIsSuperadmin) {
+    return "Akun ini memegang izin yang tidak Anda miliki. Pemulihannya harus disetujui peninjau dengan izin setara atau Superadmin.";
+  }
+  return null;
+}
+
+/**
+ * `1` bila role akun target (`?` pertama) mengizinkan sesuatu yang tidak
+ * diizinkan role aktor (`?` kedua). Dieja kembar di `turso.rs`; tes memeriksa
+ * keduanya harfiah.
+ */
+export const RESET_TARGET_IZIN_LEBIH_SQL =
+  "SELECT EXISTS(SELECT 1 FROM role_permission t WHERE t.role_id = (SELECT role_id FROM master_operator WHERE id = ?) AND t.is_allowed = 1 AND NOT EXISTS (SELECT 1 FROM role_permission a WHERE a.role_id = (SELECT role_id FROM master_operator WHERE id = ?) AND a.permission_key = t.permission_key AND a.is_allowed = 1)) AS lebih;";
+
+/**
  * Setujui permintaan pemulihan, lalu serahkan tokennya SEKALI.
  *
  * Token baru dibuat di sini, bukan saat verifikasi wajah. Itu disengaja: kalau
@@ -457,16 +492,18 @@ export interface ResetApprovalResult {
  */
 export async function approvePasswordReset(
   client: Client,
-  actorId: number,
+  actor: { id: number; isSuperadmin: boolean },
   requestId: string,
 ): Promise<ResetApprovalResult> {
   const found = await client.execute({
     sql: `
       SELECT p.id, p.status, p.delivery_status, p.identifier_used,
+             p.operator_id, COALESCE(r.is_superadmin, 0) AS target_superadmin,
              COALESCE(m.nama_operator, '') AS nama_operator,
              CASE WHEN p.expires_at <= ${NOW_SQL} THEN 1 ELSE 0 END AS kedaluwarsa
       FROM password_reset_request p
       LEFT JOIN master_operator m ON m.id = p.operator_id
+      LEFT JOIN app_role r ON r.id = m.role_id
       WHERE p.id = ? LIMIT 1;
     `,
     args: [requestId.trim()],
@@ -475,6 +512,23 @@ export async function approvePasswordReset(
   if (!row) {
     throw new PasswordResetError("Permintaan pemulihan tidak ditemukan.", 404);
   }
+  const targetOperatorId =
+    row.operator_id == null ? null : Number(row.operator_id);
+  const izinLebih =
+    targetOperatorId !== null && !actor.isSuperadmin
+      ? await client.execute({
+          sql: RESET_TARGET_IZIN_LEBIH_SQL,
+          args: [targetOperatorId, actor.id],
+        })
+      : null;
+  const penolakan = resetApprovalRejection({
+    actorId: actor.id,
+    actorIsSuperadmin: actor.isSuperadmin,
+    targetOperatorId,
+    targetIsSuperadmin: Number(row.target_superadmin) === 1,
+    targetHasExtraPermission: Number(izinLebih?.rows[0]?.lebih ?? 0) === 1,
+  });
+  if (penolakan) throw new PasswordResetError(penolakan, 403);
   if (String(row.status ?? "") !== "Menunggu Verifikasi") {
     throw new PasswordResetError(
       "Permintaan ini sudah diproses sebelumnya.",
@@ -519,7 +573,7 @@ export async function approvePasswordReset(
   await client
     .execute({
       sql: `INSERT INTO role_permission_audit (actor_operator_id, action, detail, created_at) VALUES (?, 'password-reset-approve', ?, ${NOW_SQL});`,
-      args: [actorId, requestId.trim()],
+      args: [actor.id, requestId.trim()],
     })
     .catch(() => undefined);
 

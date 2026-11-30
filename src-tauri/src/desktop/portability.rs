@@ -206,15 +206,30 @@ fn backup_file_name(encrypted: bool) -> String {
     format!("absensi-sppg-{stamp}.{extension}")
 }
 
-/// Keluarkan isi database hub ke satu berkas mandiri.
-///
-/// Frasa sandi kosong menghasilkan berkas SQLite polos — berguna untuk diagnosa
-/// karena bisa dibuka di DB Browser, tetapi ia memuat hash password, rahasia
-/// TOTP, dan foto absensi. Pemanggil WAJIB memperingatkan penggunanya.
+/// Frasa sandi ekspor minimal; kembar `MIN_FRASA` di `DatabaseBackupCard.tsx`.
+const MIN_FRASA_EKSPOR: usize = 8;
+
+/// Frasa sandi ekspor wajib (temuan T-19): hub memuat hash password,
+/// `totp_secret`, data pribadi HRIS, dan rekening karyawan. Cadangan polos lama
+/// tetap bisa dipulihkan; yang ditutup hanya pembuatan yang baru.
+fn frasa_ekspor(passphrase: Option<&str>) -> Result<&str, CommandError> {
+    passphrase
+        .map(str::trim)
+        .filter(|value| value.chars().count() >= MIN_FRASA_EKSPOR)
+        .ok_or_else(|| {
+            CommandError::new(
+                "VALIDATION_ERROR",
+                format!("Isi frasa sandi cadangan minimal {MIN_FRASA_EKSPOR} karakter."),
+            )
+        })
+}
+
+/// Keluarkan isi database hub ke satu berkas mandiri, selalu terenkripsi.
 pub fn export_database(
     state: &DesktopState,
     passphrase: Option<&str>,
 ) -> Result<ExportReport, CommandError> {
+    let passphrase = Some(frasa_ekspor(passphrase)?);
     let source = hub_path(state)?;
     if !source.is_file() {
         return Err(CommandError::new(
@@ -231,7 +246,6 @@ pub fn export_database(
     let plain_path = staging_dir.join("hub-export.db");
     vacuum_into(&source, &plain_path)?;
 
-    let passphrase = passphrase.map(str::trim).filter(|value| !value.is_empty());
     let encrypted = passphrase.is_some();
     let file_name = backup_file_name(encrypted);
     let output = staging_dir.join(&file_name);
@@ -275,6 +289,39 @@ pub fn export_database(
 /// Menolak lebih awal jauh lebih baik daripada menimpa data perusahaan dengan
 /// berkas yang ternyata bukan database, atau yang skemanya lebih baru daripada
 /// yang dipahami aplikasi ini.
+/// Buang trigger dan view bawaan berkas cadangan sebelum dipasang (T-51).
+///
+/// Keduanya kode, bukan data: berkas buatan orang lain bisa membawa trigger
+/// yang menaikkan role setiap kali baris operator berubah, mematikan penjaga
+/// append-only, atau view dengan rumus lain. `CREATE … IF NOT EXISTS` di
+/// `ensure_schema` tidak pernah menimpa yang sudah ada, jadi semuanya dibuang
+/// di sini dan baris sentinel negatif dihapus supaya `ensure_schema` berjalan
+/// penuh lagi dan memasang versi aslinya. Trigger dibuang lebih dulu karena
+/// `DELETE` pada `schema_migration` bisa memicu trigger bawaan berkas.
+fn bersihkan_objek_skema(path: &Path) -> Result<usize, CommandError> {
+    let rusak = || CommandError::new("BACKUP_CORRUPT", "Berkas cadangan tidak dapat disiapkan.");
+    let connection = Connection::open(path).map_err(|_| rusak())?;
+    let objek: Vec<(String, String)> = {
+        let mut statement = connection
+            .prepare("SELECT type, name FROM sqlite_master WHERE type IN ('trigger', 'view') AND name NOT LIKE 'sqlite_%' ORDER BY type, name;")
+            .map_err(|_| rusak())?;
+        let baris = statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(|_| rusak())?;
+        baris.collect::<Result<_, _>>().map_err(|_| rusak())?
+    };
+    for (jenis, nama) in &objek {
+        let kata = if jenis == "trigger" { "TRIGGER" } else { "VIEW" };
+        connection
+            .execute_batch(&format!("DROP {kata} IF EXISTS \"{}\";", nama.replace('"', "\"\"")))
+            .map_err(|_| rusak())?;
+    }
+    connection
+        .execute("DELETE FROM schema_migration WHERE version < 0;", [])
+        .map_err(|_| rusak())?;
+    Ok(objek.len())
+}
+
 fn inspect_candidate(path: &Path) -> Result<(i64, i64), CommandError> {
     let connection = Connection::open(path).map_err(|_| {
         CommandError::new(
@@ -424,6 +471,7 @@ fn import_payload(
     }
 
     let (schema_version, table_count) = inspect_candidate(&candidate)?;
+    bersihkan_objek_skema(&candidate)?;
 
     // Simpan berkas lama sebelum ditimpa. Pemulihan yang keliru tidak boleh
     // berarti kehilangan data yang sudah ada.
@@ -461,6 +509,10 @@ fn import_payload(
             format!("Database cadangan tidak dapat dipasang: {error}"),
         ));
     }
+
+    // Hub baru belum diverifikasi: tanpa ini cache proses menganggapnya
+    // mutakhir dan trigger/view yang baru dibuang tidak dipasang ulang.
+    super::turso::lupakan_skema_terverifikasi();
 
     Ok(ImportReport {
         schema_version,
@@ -592,6 +644,46 @@ mod tests {
     }
 
     #[test]
+    fn trigger_dan_view_cadangan_dibuang_sebelum_dipasang() {
+        let dir = tempdir().expect("dir");
+        let hub = dir.path().join("hub.db");
+        buat_hub(&hub);
+        Connection::open(&hub)
+            .expect("buka")
+            .execute_batch(
+                "CREATE TRIGGER trg_jejak_pintu AFTER UPDATE ON master_operator
+                   BEGIN UPDATE app_role SET role_key = 'superadmin'; END;
+                 CREATE VIEW inventory_saldo AS SELECT 999 AS stok;
+                 CREATE TRIGGER \"aneh\"\"nama\" AFTER DELETE ON schema_migration
+                   BEGIN INSERT INTO master_data (id_unik, nama) VALUES ('X', 'X'); END;
+                 INSERT INTO schema_migration (version, name, applied_at) VALUES (-2047, 'sentinel', '2026-01-01');",
+            )
+            .expect("objek asing");
+
+        assert_eq!(bersihkan_objek_skema(&hub).expect("bersih"), 3);
+
+        let connection = Connection::open(&hub).expect("buka ulang");
+        let sisa: i64 = connection
+            .query_row("SELECT COUNT(*) FROM sqlite_master WHERE type IN ('trigger', 'view');", [], |row| row.get(0))
+            .expect("hitung");
+        assert_eq!(sisa, 0);
+        let sentinel: i64 = connection
+            .query_row("SELECT COUNT(*) FROM schema_migration WHERE version < 0;", [], |row| row.get(0))
+            .expect("sentinel");
+        assert_eq!(sentinel, 0, "sentinel dihapus supaya ensure_schema berjalan penuh");
+        // Trigger DELETE asing sudah dibuang sebelum sentinel dihapus.
+        let data: Vec<String> = connection
+            .prepare("SELECT id_unik FROM master_data ORDER BY id_unik;")
+            .expect("siapkan")
+            .query_map([], |row| row.get(0))
+            .expect("baca")
+            .collect::<Result<_, _>>()
+            .expect("baris");
+        assert_eq!(data, vec!["K-1".to_owned()]);
+        assert!(inspect_candidate(&hub).is_ok(), "versi positif tetap utuh");
+    }
+
+    #[test]
     fn hub_yang_sah_diterima_dengan_versi_skemanya() {
         let dir = tempdir().expect("dir");
         let hub = dir.path().join("hub.db");
@@ -600,5 +692,13 @@ mod tests {
         let (versi, jumlah_tabel) = inspect_candidate(&hub).expect("harus diterima");
         assert_eq!(versi, CLIENT_SCHEMA_VERSION);
         assert!(jumlah_tabel >= 5);
+    }
+
+    #[test]
+    fn frasa_ekspor_wajib_minimal_delapan_karakter() {
+        for kosong in [None, Some(""), Some("   "), Some("1234567"), Some(" 1234567 ")] {
+            assert_eq!(frasa_ekspor(kosong).expect_err("ditolak").code, "VALIDATION_ERROR");
+        }
+        assert_eq!(frasa_ekspor(Some("  rahasia8  ")).expect("diterima"), "rahasia8");
     }
 }

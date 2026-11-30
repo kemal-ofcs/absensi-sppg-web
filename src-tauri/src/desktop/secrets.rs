@@ -308,6 +308,56 @@ pub fn load_offline(
     Ok(credential)
 }
 
+/// `operator_id` milik snapshot login offline untuk `identifier` di perangkat
+/// ini, atau `None` bila perangkat belum pernah menyimpannya.
+pub fn offline_operator_id(state: &DesktopState, identifier: &str) -> Option<i64> {
+    let key = storage::find_identity_key(&state.data_dir, &state.server_origin(), identifier)
+        .ok()
+        .flatten()?;
+    storage::database(&state.data_dir)
+        .ok()?
+        .query_row(
+            "SELECT operator_id FROM desktop_credential_index WHERE identity_key = ? LIMIT 1;",
+            [&key],
+            |row| row.get(0),
+        )
+        .ok()
+}
+
+/// Hapus snapshot login offline satu operator di perangkat ini (temuan T-27).
+/// Dipanggil HANYA ketika cloud menyatakan pasti akunnya nonaktif atau tidak
+/// ada; password salah tidak pernah menghapusnya, supaya orang lain tidak bisa
+/// menghapus akses offline seseorang dengan mengetik password asal.
+pub fn lupakan_offline_operator(state: &DesktopState, operator_id: i64) -> Result<(), CommandError> {
+    let connection = storage::database(&state.data_dir)?;
+    let keys = {
+        let mut statement = connection
+            .prepare("SELECT identity_key FROM desktop_credential_index WHERE operator_id = ?;")
+            .map_err(|_| CommandError::internal())?;
+        let rows = statement
+            .query_map([operator_id], |row| row.get::<_, String>(0))
+            .map_err(|_| CommandError::internal())?;
+        rows.filter_map(Result::ok).collect::<Vec<_>>()
+    };
+    let _guard = state
+        .vault_lock
+        .lock()
+        .map_err(|_| CommandError::internal())?;
+    for key in &keys {
+        let (snapshot_path, salt_path) = credential_paths(state, key)?;
+        let _ = fs::remove_file(snapshot_path);
+        let _ = fs::remove_file(salt_path);
+    }
+    // Alias ikut terhapus lewat ON DELETE CASCADE.
+    connection
+        .execute(
+            "DELETE FROM desktop_credential_index WHERE operator_id = ?;",
+            [operator_id],
+        )
+        .map_err(|_| CommandError::internal())?;
+    Ok(())
+}
+
 pub fn save_turso_config(state: &DesktopState, config: &TursoConfig) -> Result<(), CommandError> {
     let directory = state.data_dir.join("credentials");
     fs::create_dir_all(&directory).map_err(|_| CommandError::internal())?;
@@ -494,7 +544,8 @@ mod tests {
 
     use super::{
         clear_turso_config, credential_paths, delete_os_vault_secret, device_id, identity_key,
-        legacy_identity_key, load_offline, load_turso_config, provision, save_turso_config,
+        legacy_identity_key, load_offline, load_turso_config, lupakan_offline_operator,
+        offline_operator_id, provision, save_turso_config,
         write_snapshot,
     };
     use crate::desktop::{
@@ -580,6 +631,26 @@ mod tests {
             identity_key("https://buyer-a.example", 1, "device-a"),
             identity_key("https://buyer-a.example", 1, "device-b")
         );
+    }
+
+    /// T-27: akun yang dinyatakan nonaktif oleh cloud kehilangan login
+    /// offline-nya, lewat username maupun kode operator.
+    #[test]
+    fn snapshot_offline_akun_nonaktif_dihapus() {
+        let directory = TempDir::new().expect("temporary directory");
+        let state = test_state(&directory, "https://buyer-a.example", 24);
+        provision(&state, test_operator(), "correct horse battery staple")
+            .expect("provision snapshot");
+        assert_eq!(offline_operator_id(&state, "spd007"), Some(7));
+
+        lupakan_offline_operator(&state, 7).expect("hapus snapshot");
+
+        assert_eq!(offline_operator_id(&state, "operator.test"), None);
+        for identifier in ["operator.test", "spd007"] {
+            let error = load_offline(&state, identifier, "correct horse battery staple")
+                .expect_err("snapshot sudah dihapus");
+            assert_eq!(error.code, "OFFLINE_NOT_PROVISIONED");
+        }
     }
 
     #[test]

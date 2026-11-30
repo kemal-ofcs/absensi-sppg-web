@@ -752,6 +752,49 @@ fn persist_rejection(
     enqueue_scan(transaction, client_id, local_id, log, None, None, None)
 }
 
+// Jam acuan (audit keamanan P4, T-02).
+
+/// Jam database terakhir (epoch detik) beserta `Instant` saat ia dibaca.
+/// `Instant` monoton: tidak ikut berubah bila jam Windows/Android diubah, jadi
+/// perkiraan "sekarang" = jam database + waktu yang benar-benar berlalu.
+/// Hilang saat aplikasi ditutup; setelah itu scan ditandai sampai sync lagi.
+static JAM_ACUAN: std::sync::Mutex<Option<(i64, std::time::Instant)>> =
+    std::sync::Mutex::new(None);
+
+/// Selisih jam perangkat yang masih diterima (5 menit).
+pub const BATAS_SELISIH_JAM_DETIK: i64 = 300;
+pub const CATATAN_JAM_BELUM_TERVERIFIKASI: &str =
+    "Jam perangkat belum terverifikasi (belum sinkron sejak aplikasi dibuka).";
+
+/// Dipanggil setelah sync berhasil membaca jam database.
+pub fn catat_jam_acuan(jam_database: i64) {
+    if let Ok(mut acuan) = JAM_ACUAN.lock() {
+        *acuan = Some((jam_database, std::time::Instant::now()));
+    }
+}
+
+fn perkiraan_jam_acuan() -> Option<i64> {
+    let acuan = JAM_ACUAN.lock().ok()?;
+    acuan.map(|(jam, sejak)| jam + sejak.elapsed().as_secs() as i64)
+}
+
+/// `Ok(true)` = jam perangkat cocok dengan acuan, `Ok(false)` = belum ada
+/// acuan (scan diterima dan ditandai), `Err` = selisih melebihi batas.
+pub fn periksa_jam_perangkat(jam_perangkat: i64, perkiraan: Option<i64>) -> Result<bool, String> {
+    let Some(perkiraan) = perkiraan else {
+        return Ok(false);
+    };
+    let selisih = jam_perangkat - perkiraan;
+    if selisih.abs() > BATAS_SELISIH_JAM_DETIK {
+        let menit = (selisih.abs() + 59) / 60;
+        let arah = if selisih > 0 { "lebih cepat" } else { "lebih lambat" };
+        return Err(format!(
+            "Scan ditolak: jam perangkat {arah} {menit} menit dari jam server. Perbaiki jam perangkat lalu ulangi."
+        ));
+    }
+    Ok(true)
+}
+
 fn current_jakarta_moment(transaction: &Transaction<'_>) -> Result<LocalMoment, CommandError> {
     transaction
         .query_row(
@@ -1142,6 +1185,16 @@ fn submit_internal(
         Some(value) => value.clone(),
         None => current_jakarta_moment(&transaction)?,
     };
+    // T-02: jam scan diambil dari jam OS perangkat. Bila ada jam acuan dari
+    // sync, selisih lebih dari 5 menit ditolak (juga saat offline, selama
+    // aplikasi belum ditutup); tanpa acuan, scan diterima tetapi ditandai.
+    let jam_terverifikasi = match moment_override {
+        Some(_) => true,
+        None => match periksa_jam_perangkat(storage::now_epoch_seconds(), perkiraan_jam_acuan()) {
+            Ok(terverifikasi) => terverifikasi,
+            Err(pesan) => return Ok(failure(&pesan, None)),
+        },
+    };
     let employee = transaction
         .query_row(
             r#"
@@ -1280,6 +1333,30 @@ fn submit_internal(
                 None,
             ));
         };
+        // T-03: Android menandai fix dari aplikasi Fake GPS. Tanda ini dikirim
+        // gateway Mobile; desktop tidak pernah mengisinya.
+        if input.get("lokasiPalsu").and_then(Value::as_bool) == Some(true) {
+            let log = rejected_log(
+                &moment.timestamp,
+                &initial_work_date,
+                &moment.time,
+                &employee,
+                operator_code,
+                "Lokasi palsu terdeteksi",
+                "",
+            );
+            persist_rejection(&transaction, &client_id, &log)?;
+            transaction.commit().map_err(|_| CommandError::internal())?;
+            return Ok(failure_with_context(
+                "Scan ditolak: perangkat memakai lokasi palsu (aplikasi Fake GPS). Matikan aplikasi itu lalu ulangi.",
+                &employee,
+                "Lokasi palsu terdeteksi",
+                "",
+                None,
+                None,
+                None,
+            ));
+        }
         let distance = distance_meters(lat, lng, office_lat, office_lng);
         if distance > radius {
             let log = rejected_log(
@@ -2194,6 +2271,12 @@ fn submit_internal(
         Some(clearance) => format!("{system_note}. {clearance}"),
         None => system_note,
     };
+    // T-02: scan yang diterima tanpa jam acuan ditandai untuk ditinjau.
+    let system_note = match (jam_terverifikasi, system_note.trim().is_empty()) {
+        (true, _) => system_note,
+        (false, true) => CATATAN_JAM_BELUM_TERVERIFIKASI.to_owned(),
+        (false, false) => format!("{system_note}. {CATATAN_JAM_BELUM_TERVERIFIKASI}"),
+    };
     let log = decision_log(
         &moment,
         &employee,
@@ -2239,6 +2322,21 @@ fn submit_internal(
 
 #[cfg(test)]
 mod tests {
+    /// T-02: tanpa acuan scan diterima tetapi ditandai; dengan acuan, selisih
+    /// lebih dari 5 menit ke arah mana pun ditolak.
+    #[test]
+    fn jam_perangkat_dibandingkan_dengan_jam_acuan() {
+        use super::periksa_jam_perangkat;
+        assert_eq!(periksa_jam_perangkat(1_000, None), Ok(false));
+        assert_eq!(periksa_jam_perangkat(1_000, Some(1_000)), Ok(true));
+        assert_eq!(periksa_jam_perangkat(1_300, Some(1_000)), Ok(true));
+        assert_eq!(periksa_jam_perangkat(700, Some(1_000)), Ok(true));
+        let maju = periksa_jam_perangkat(1_000 + 1_800, Some(1_000)).expect_err("maju 30 menit");
+        assert!(maju.contains("lebih cepat 30 menit"), "{maju}");
+        let mundur = periksa_jam_perangkat(1_000 - 301, Some(1_000)).expect_err("mundur");
+        assert!(mundur.contains("lebih lambat 6 menit"), "{mundur}");
+    }
+
     use std::sync::{Mutex, RwLock};
 
     use reqwest::Client;

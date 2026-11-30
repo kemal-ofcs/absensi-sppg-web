@@ -41,6 +41,7 @@ import {
 import { createQrPng, employeeQrPayload } from "@/lib/client/qr-code";
 import { useAuth } from "@/lib/context/AuthContext";
 import {
+  gantiTokenKartu,
   generateTokenMassal,
   getDaftarKaryawan,
   importKaryawanMassal,
@@ -103,6 +104,7 @@ export default function KaryawanPage() {
     nama: string;
     png: string;
   } | null>(null);
+  const [konfirmasiGantiToken, setKonfirmasiGantiToken] = useState(false);
   const [detailKaryawan, setDetailKaryawan] = useState<Record<
     string,
     unknown
@@ -637,6 +639,28 @@ export default function KaryawanPage() {
       setErrorMsg(
         err instanceof Error ? err.message : "Gagal menyimpan QR PNG.",
       );
+    }
+  };
+
+  // Kartu hilang atau terfoto orang lain (T-08/T-16): token baru membuat
+  // kartu lama langsung tidak bisa di-scan.
+  const handleGantiToken = async () => {
+    if (!qrPreview || isSubmittingRef.current) return;
+    isSubmittingRef.current = true;
+    try {
+      const hasil = await gantiTokenKartu(qrPreview.id);
+      setQrPreview({ ...qrPreview, png: await createQrPng(hasil.qr_code) });
+      setKonfirmasiGantiToken(false);
+      setAlertMsg(
+        `Token kartu ${qrPreview.nama} sudah diganti. Kartu lama tidak berlaku lagi, cetak ulang kartunya.`,
+      );
+      await loadData();
+    } catch (err: unknown) {
+      setErrorMsg(
+        err instanceof Error ? err.message : "Token kartu gagal diganti.",
+      );
+    } finally {
+      isSubmittingRef.current = false;
     }
   };
 
@@ -1392,7 +1416,10 @@ export default function KaryawanPage() {
         <Modal
           title={`QR Token Absensi: ${qrPreview.nama}`}
           titleId="qr-preview-title"
-          onClose={() => setQrPreview(null)}
+          onClose={() => {
+            setQrPreview(null);
+            setKonfirmasiGantiToken(false);
+          }}
         >
           <div className="flex flex-col items-center gap-4 text-center">
             <Image
@@ -1413,6 +1440,41 @@ export default function KaryawanPage() {
             >
               📥 Simpan QR sebagai PNG
             </button>
+            {canManage ? (
+              konfirmasiGantiToken ? (
+                <div className="w-full space-y-3 rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-left">
+                  <p className="text-xs leading-5 text-rose-200">
+                    Kartu yang sudah dicetak untuk {qrPreview.nama} langsung
+                    tidak bisa dipakai scan. Lanjutkan hanya bila kartunya
+                    hilang atau terfoto orang lain, lalu cetak ulang kartunya.
+                  </p>
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void handleGantiToken()}
+                      className="rounded-xl bg-rose-500 px-4 py-2 text-xs font-bold text-on-accent transition hover:bg-rose-400"
+                    >
+                      Ganti token
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setKonfirmasiGantiToken(false)}
+                      className="rounded-xl border border-white/10 px-4 py-2 text-xs font-bold text-slate-300"
+                    >
+                      Batal
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setKonfirmasiGantiToken(true)}
+                  className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-4 py-2 text-xs font-bold text-rose-300 transition hover:bg-rose-500/20"
+                >
+                  Ganti token kartu
+                </button>
+              )
+            ) : null}
           </div>
         </Modal>
       ) : null}

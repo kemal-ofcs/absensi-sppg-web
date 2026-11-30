@@ -107,6 +107,27 @@ export async function generateTokenMassal() {
   );
 }
 
+/**
+ * Ganti token kartu satu personil: kartu lama langsung tidak bisa di-scan.
+ * Mengembalikan `qr_code` baru untuk dicetak ulang (T-08/T-16).
+ */
+export async function gantiTokenKartu(idUnik: string) {
+  if (isDesktopRuntime()) {
+    const result = await invokeDesktop<{
+      sukses: true;
+      id_unik: string;
+      qr_code: string;
+    }>("desktop_rotate_employee_token", { idUnik });
+    kickDesktopSync();
+    return result;
+  }
+  return requestWebApi<{ sukses: true; id_unik: string; qr_code: string }>(
+    "/api/employees",
+    "PUT",
+    { action: "rotate-token", idUnik },
+  );
+}
+
 export async function importKaryawanMassal(drafts: KaryawanInput[]) {
   if (isDesktopRuntime()) {
     const result = await invokeDesktop<{

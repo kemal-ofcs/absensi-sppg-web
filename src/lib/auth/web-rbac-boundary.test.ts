@@ -3,6 +3,7 @@ import { type Client, createClient } from "@libsql/client";
 import { canAccessArea } from "@/lib/auth/access";
 import {
   checkLoginRateLimit,
+  clearLoginFailures,
   consumeLoginAttempt,
   recordLoginFailure,
 } from "@/lib/auth/login-rate-limit";
@@ -253,6 +254,52 @@ describe("Web RBAC trusted boundary", () => {
       }
       expect(results.slice(0, 5).every((result) => result.allowed)).toBe(true);
       expect(results[5]?.allowed).toBe(false);
+    } finally {
+      client.close();
+    }
+  });
+
+  // Temuan T-25: tebakan ke satu akun yang disebar ke banyak alamat.
+  test("satu akun terblokir lintas alamat setelah 20 percobaan", async () => {
+    const { client } = await createFixture();
+    try {
+      const now = new Date("2026-08-09T01:00:00.000Z");
+      const results = [];
+      for (let attempt = 0; attempt < 21; attempt += 1) {
+        results.push(
+          await consumeLoginAttempt(
+            client,
+            `198.51.100.${attempt}`,
+            "target-user",
+            now,
+          ),
+        );
+      }
+      expect(results.slice(0, 20).every((result) => result.allowed)).toBe(true);
+      expect(results[20]?.allowed).toBe(false);
+    } finally {
+      client.close();
+    }
+  });
+
+  // Temuan T-25: login sukses tidak menghapus jejak gagal dari alamat yang sama.
+  test("login sukses hanya mengembalikan satu jatah alamat", async () => {
+    const { client } = await createFixture();
+    try {
+      const now = new Date("2026-08-09T01:00:00.000Z");
+      const alamat = "203.0.113.12";
+      for (let target = 0; target < 10; target += 1) {
+        await consumeLoginAttempt(client, alamat, `korban-${target}`, now);
+        await consumeLoginAttempt(client, alamat, "akun-sendiri", now);
+        await clearLoginFailures(client, alamat, "akun-sendiri");
+      }
+      const berikutnya = await consumeLoginAttempt(
+        client,
+        alamat,
+        "korban-baru",
+        now,
+      );
+      expect(berikutnya.allowed).toBe(false);
     } finally {
       client.close();
     }

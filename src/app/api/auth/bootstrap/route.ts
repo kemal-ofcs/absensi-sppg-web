@@ -23,6 +23,7 @@ import {
   toApiErrorResponse,
 } from "@/lib/server/http/api-response";
 import {
+  aksesPublik,
   assertSameOriginMutation,
   getClientAddress,
 } from "@/lib/server/http/request-security";
@@ -72,6 +73,7 @@ const bodySchema = z
  *    selamanya, walau tokennya masih terpasang di `.env`.
  */
 export async function POST(request: NextRequest) {
+  aksesPublik("provisioning Superadmin pertama, dijaga token setup");
   try {
     assertSameOriginMutation(request);
 

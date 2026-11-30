@@ -2,7 +2,10 @@ import { type NextRequest, NextResponse } from "next/server";
 import { resolveSetupToken } from "@/lib/server/auth/setup-token";
 import { databaseConfigIssue } from "@/lib/server/database-config";
 import { getServerDatabase } from "@/lib/server/db";
-import { isSameOriginMutation } from "@/lib/server/http/request-security";
+import {
+  aksesPublik,
+  isSameOriginMutation,
+} from "@/lib/server/http/request-security";
 
 export const runtime = "nodejs";
 
@@ -40,6 +43,7 @@ function noStoreJson(body: unknown, status = 200) {
  *    dan bukan ke jalan yang tidak tersedia.
  */
 export async function POST(request: NextRequest) {
+  aksesPublik("layar login menanyakan status provisioning");
   if (!isSameOriginMutation(request)) {
     return noStoreJson(
       { sukses: false, pesan: "Origin tidak diizinkan." },

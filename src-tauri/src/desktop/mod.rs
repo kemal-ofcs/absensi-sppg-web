@@ -22,6 +22,8 @@ pub mod license;
 pub mod models;
 mod operational;
 mod payroll_seed;
+mod pemisahan_tugas;
+mod perangkat;
 mod scanner;
 pub mod secrets;
 pub mod sql_backend;

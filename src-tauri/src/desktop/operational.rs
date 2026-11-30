@@ -822,6 +822,52 @@ pub fn generate_employee_tokens(state: &DesktopState) -> Result<Value, CommandEr
     Ok(json!({ "sukses": true, "total_generated": ids.len() }))
 }
 
+/// Ganti token kartu satu personil: kartu yang hilang atau terfoto orang lain
+/// langsung tidak bisa di-scan, dan kartu baru dicetak dari `qr_code` yang
+/// dikembalikan (audit keamanan P4, T-08/T-16). Lewat event `employee/token`
+/// yang sama dengan `generate_employee_tokens`, jadi cloud dan perangkat lain
+/// menerimanya lewat sync biasa. Padanan `gantiTokenKartu` di
+/// `services/employee.ts`.
+pub fn rotate_employee_token(state: &DesktopState, id_unik: &str) -> Result<Value, CommandError> {
+    let id = id_unik.trim();
+    let client_id = sync::ensure_client_id(state)?;
+    let mut connection = storage::database(&state.data_dir)?;
+    let transaction = connection
+        .transaction()
+        .map_err(|_| CommandError::internal())?;
+    let ada: bool = transaction
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM master_data WHERE id_unik = ?);",
+            params![id],
+            |row| row.get(0),
+        )
+        .map_err(|_| CommandError::internal())?;
+    if id.is_empty() || !ada {
+        return Err(CommandError::new("NOT_FOUND", "Personil tidak ditemukan."));
+    }
+    let event_id = sync::new_event_id(&client_id, "employee", "token");
+    let token = token_from_event(&event_id);
+    let qr_code = format!("{id}|{token}");
+    transaction
+        .execute(
+            "UPDATE master_data SET token_absensi = ?, qr_code = ?, status_qr = 'Generated' WHERE id_unik = ?;",
+            params![token, qr_code, id],
+        )
+        .map_err(|_| CommandError::internal())?;
+    sync::enqueue(
+        &transaction,
+        &client_id,
+        "employee",
+        "token",
+        id,
+        &json!({ "id_unik": id, "token_absensi": token, "qr_code": qr_code, "status_qr": "Generated" }),
+        base_revision(&transaction, "employee", id),
+    )?;
+    transaction.commit().map_err(|_| CommandError::internal())?;
+    storage::audit(&state.data_dir, None, "employee-token-rotated", Some(id));
+    Ok(json!({ "sukses": true, "id_unik": id, "qr_code": qr_code }))
+}
+
 pub fn list_shifts(state: &DesktopState) -> Result<Value, CommandError> {
     let connection = storage::database(&state.data_dir)?;
     let mut statement = connection
@@ -1738,12 +1784,44 @@ pub fn copy_to_public_dir(source: &std::path::Path, file_name: &str) -> Option<s
     None
 }
 
+/// Ekstensi yang boleh ditulis `save_desktop_file` ke folder Unduhan: hasil
+/// ekspor aplikasi dan berkas unggahan (PDF/gambar). Tanpa daftar ini, skrip di
+/// WebView bisa meletakkan `.exe`/`.bat` di Unduhan (temuan T-07).
+const EKSTENSI_SIMPAN: &[&str] = &[
+    "xlsx", "xls", "csv", "pdf", "png", "jpg", "jpeg", "webp", "json", "xml", "txt", "zip",
+    "lic", "sppgbak",
+];
+/// Batas ukuran berkas yang disimpan, sesudah base64 diurai.
+const MAKS_BYTE_SIMPAN: usize = 50 * 1024 * 1024;
+
+fn periksa_berkas_simpan(filename: &str, panjang_base64: usize) -> Result<(), CommandError> {
+    let ekstensi = filename
+        .rsplit_once('.')
+        .map(|(_, ext)| ext.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !EKSTENSI_SIMPAN.contains(&ekstensi.as_str()) {
+        return Err(CommandError::new(
+            "DESKTOP_SAVE_FAILED",
+            "Jenis berkas ini tidak dapat disimpan dari aplikasi.",
+        ));
+    }
+    // Perkiraan dari panjang base64 dulu, supaya data raksasa ditolak sebelum diurai.
+    if panjang_base64 / 4 * 3 > MAKS_BYTE_SIMPAN {
+        return Err(CommandError::new(
+            "DESKTOP_SAVE_FAILED",
+            "Berkas lebih dari 50 MB dan tidak dapat disimpan.",
+        ));
+    }
+    Ok(())
+}
+
 pub fn save_desktop_file(filename: &str, base64_data: &str) -> Result<Value, CommandError> {
+    let sanitized_filename = filename.replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_");
+    periksa_berkas_simpan(&sanitized_filename, base64_data.len())?;
+
     let bytes = decode_base64(base64_data).ok_or_else(|| {
         CommandError::new("DESKTOP_SAVE_FAILED", "Format base64 file tidak valid.")
     })?;
-
-    let sanitized_filename = filename.replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_");
 
     let mut last_error = String::new();
     for dir in public_output_dirs() {
@@ -4806,5 +4884,21 @@ mod tests_generate_alfa_hari_libur {
         let magang = list_employees(&state, &json!({ "jenis_personil": "Magang" })).expect("jenis");
         assert_eq!(magang.as_array().unwrap().len(), 1);
         assert_eq!(magang[0]["id_unik"], "EMP-BARU");
+    }
+}
+
+#[cfg(test)]
+mod tests_simpan_berkas {
+    use super::periksa_berkas_simpan;
+
+    #[test]
+    fn hanya_ekstensi_ekspor_dan_ukuran_wajar_yang_disimpan() {
+        for nama in ["laporan.xlsx", "Slip.PDF", "foto.jpeg", "data.csv", "transfer.txt"] {
+            assert!(periksa_berkas_simpan(nama, 100).is_ok(), "{nama}");
+        }
+        for nama in ["pasang.exe", "x.bat", "x.exe.", "x.exe ", "tanpa-ekstensi", "x.pdf.lnk"] {
+            assert!(periksa_berkas_simpan(nama, 100).is_err(), "{nama}");
+        }
+        assert!(periksa_berkas_simpan("besar.pdf", 80 * 1024 * 1024).is_err());
     }
 }

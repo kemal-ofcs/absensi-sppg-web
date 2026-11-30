@@ -86,6 +86,8 @@ const PAYROLL_TAX_PERIOD_MIGRATION_VERSION = 45;
 const ACCOUNT_DELETE_MIGRATION_VERSION = 46;
 const KINERJA_REIMBURSE_MIGRATION_VERSION = 47;
 const PAYROLL_BASIS_AND_EMPLOYEE_CREATED_MIGRATION_VERSION = 48;
+const PERANGKAT_MIGRATION_VERSION = 49;
+const TOTP_LANGKAH_MIGRATION_VERSION = 50;
 
 /**
  * v16 — aturan jam scan baru: Jam Kerja Normal = (Jam Pulang − Jam Masuk) −
@@ -478,6 +480,13 @@ export async function runDatabaseMigrations(client: Client) {
       "master_operator",
       "password_recovery_created_at",
       "ALTER TABLE master_operator ADD COLUMN password_recovery_created_at TEXT;",
+    ],
+    // Langkah TOTP terakhir yang dipakai login (v50, temuan T-26). Dieja di
+    // sini DAN di daftar ensure_column `turso.rs`.
+    [
+      "master_operator",
+      "totp_last_step",
+      "ALTER TABLE master_operator ADD COLUMN totp_last_step INTEGER;",
     ],
     [
       "tax_rules",
@@ -1772,6 +1781,22 @@ export async function runDatabaseMigrations(client: Client) {
     args: [INVENTORY_ITEM_DELETE_MIGRATION_VERSION, now],
   });
 
+  // v49: daftar perangkat dan sakelar cabut, cloud-only (`perangkat.rs`,
+  // `services/perangkat.ts`, temuan T-18). DDL WAJIB identik dengan `turso.rs`.
+  await client.execute(`
+    CREATE TABLE IF NOT EXISTS perangkat_terdaftar (
+      kode_perangkat TEXT PRIMARY KEY,
+      nama TEXT NOT NULL DEFAULT '',
+      platform TEXT NOT NULL DEFAULT '',
+      operator_terakhir TEXT,
+      terakhir_terlihat TEXT NOT NULL,
+      dicabut_pada TEXT,
+      dicabut_oleh TEXT,
+      alasan_cabut TEXT,
+      created_at TEXT NOT NULL
+    );
+  `);
+
   // v33: notifikasi grup Telegram, cloud-only seperti `app_mail_config`. DDL
   // WAJIB identik dengan `turso.rs`. `kejadian` tanpa CHECK: barisnya hanya
   // ditulis pengirim (`services/telegram.ts`).
@@ -2882,6 +2907,18 @@ export async function runDatabaseMigrations(client: Client) {
     sql: `INSERT OR IGNORE INTO schema_migration (version, name, applied_at)
           VALUES (?, 'payroll-basis-employee-created', ?);`,
     args: [PAYROLL_BASIS_AND_EMPLOYEE_CREATED_MIGRATION_VERSION, now],
+  });
+  // v49: daftar perangkat dan sakelar cabut (`perangkat_terdaftar`, T-18).
+  await client.execute({
+    sql: `INSERT OR IGNORE INTO schema_migration (version, name, applied_at)
+          VALUES (?, 'perangkat-terdaftar', ?);`,
+    args: [PERANGKAT_MIGRATION_VERSION, now],
+  });
+  // v50: `master_operator.totp_last_step` (T-26; ALTER-nya di daftar kolom).
+  await client.execute({
+    sql: `INSERT OR IGNORE INTO schema_migration (version, name, applied_at)
+          VALUES (?, 'totp-langkah-terakhir', ?);`,
+    args: [TOTP_LANGKAH_MIGRATION_VERSION, now],
   });
 
   await client.execute(

@@ -18,7 +18,9 @@ export const runtime = "nodejs";
 export async function POST(request: NextRequest) {
   try {
     assertSameOriginMutation(request);
-    const actor = await requireWebPermission(request, "attendance_audit.view");
+    // Audit ini ikut menulis baris alfa, jadi izinnya sama dengan
+    // `desktop_trigger_generate_alfa` (temuan T-30), bukan izin lihat.
+    const actor = await requireWebPermission(request, "alfa.trigger");
     await ensureServerDatabaseInitialized();
     const result = await jalankanAuditKualitasAbsensi();
     const revision = await recordOperationalChange(getServerDatabase(), {

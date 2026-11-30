@@ -7,6 +7,8 @@ import {
   mock,
   test,
 } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { type Client, createClient } from "@libsql/client";
 import { verifyPassword } from "@/lib/auth/password";
 import { hashSessionToken } from "@/lib/auth/session-token";
@@ -38,6 +40,8 @@ const {
   resolvePasswordResetRoute,
   swapResetChallenge,
   verifyResetLiveness,
+  RESET_TARGET_IZIN_LEBIH_SQL,
+  resetApprovalRejection,
 } = await import("@/lib/server/auth/password-reset");
 
 let client: Client;
@@ -694,7 +698,96 @@ describe("resolvePasswordResetRoute", () => {
   });
 });
 
+// Vektor yang sama diuji `reset_approval_rejection` di `turso.rs`.
+describe("resetApprovalRejection", () => {
+  const kasus: Array<
+    [number, boolean, number | null, boolean, boolean, boolean]
+  > = [
+    // actorId, actorSuper, targetId, targetSuper, izinLebih, ditolak
+    [5, false, 7, false, false, false],
+    [5, false, 5, false, false, true],
+    [5, true, 5, true, false, true],
+    [5, false, 7, true, false, true],
+    [5, true, 7, true, false, false],
+    [5, false, null, false, false, false],
+    [5, false, 7, false, true, true],
+    [5, true, 7, false, true, false],
+  ];
+  for (const [
+    actorId,
+    actorSuper,
+    targetId,
+    targetSuper,
+    lebih,
+    ditolak,
+  ] of kasus) {
+    test(`aktor ${actorId}/${actorSuper} → target ${targetId}/${targetSuper}/${lebih}`, () => {
+      const hasil = resetApprovalRejection({
+        actorId,
+        actorIsSuperadmin: actorSuper,
+        targetOperatorId: targetId,
+        targetIsSuperadmin: targetSuper,
+        targetHasExtraPermission: lebih,
+      });
+      expect(hasil !== null).toBe(ditolak);
+    });
+  }
+
+  // Salinan Mobile tidak membawa `turso.rs` desktop; di sana dilewati.
+  let rust = "";
+  try {
+    rust = readFileSync(
+      join(import.meta.dir, "../../../../src-tauri/src/desktop/turso.rs"),
+      "utf8",
+    );
+  } catch {
+    rust = "";
+  }
+  test.skipIf(!rust)("SQL izin lebih dieja sama persis di Rust", () => {
+    expect(rust).toContain(`"${RESET_TARGET_IZIN_LEBIH_SQL}"`);
+  });
+});
+
 describe("approvePasswordReset", () => {
+  // Peninjau sengaja BUKAN pemohon: menyetujui pengajuan sendiri ditolak.
+  // Ia operator nyata ber-role sama dengan target, karena peninjau yang
+  // izinnya lebih sempit ditolak (temuan T-24).
+  const peninjau = { id: 999_001, isSuperadmin: false };
+  const rolePeninjau = (roleKey: string | null) =>
+    client.execute({
+      sql: "UPDATE master_operator SET role_id = (SELECT id FROM app_role WHERE role_key = ? LIMIT 1) WHERE id = ?;",
+      args: [roleKey, peninjau.id],
+    });
+
+  beforeAll(async () => {
+    await client.execute({
+      sql: `INSERT INTO master_operator (id, kode_operator, nama_operator, username, password_hash, role, status)
+            VALUES (?, 'PNJ001', 'Peninjau', 'peninjau', ?, 'Operator', 'Aktif');`,
+      args: [peninjau.id, baselinePasswordHash],
+    });
+  });
+
+  beforeEach(() => rolePeninjau("operator"));
+
+  test("pemohon menyetujui pengajuannya sendiri ditolak", async () => {
+    const requestId = await pendingApproval();
+    await expect(
+      approvePasswordReset(
+        client,
+        { id: operatorId, isSuperadmin: false },
+        requestId,
+      ),
+    ).rejects.toThrow("akun Anda sendiri");
+  });
+
+  test("peninjau berizin lebih sempit dari target ditolak", async () => {
+    const requestId = await pendingApproval();
+    await rolePeninjau(null);
+    await expect(
+      approvePasswordReset(client, peninjau, requestId),
+    ).rejects.toThrow("izin yang tidak Anda miliki");
+  });
+
   /** Bawa satu permintaan sampai ke status menunggu persetujuan. */
   async function pendingApproval() {
     const issued = await confirmResetAccount(
@@ -714,7 +807,7 @@ describe("approvePasswordReset", () => {
 
   test("token yang diserahkan peninjau benar-benar dapat dipakai", async () => {
     const requestId = await pendingApproval();
-    const hasil = await approvePasswordReset(client, operatorId, requestId);
+    const hasil = await approvePasswordReset(client, peninjau, requestId);
 
     expect(hasil.token.length).toBeGreaterThan(16);
     expect(hasil.namaOperator).toBe("Operator Satu");
@@ -740,7 +833,7 @@ describe("approvePasswordReset", () => {
 
   test("hanya hash tokennya yang tersimpan", async () => {
     const requestId = await pendingApproval();
-    const hasil = await approvePasswordReset(client, operatorId, requestId);
+    const hasil = await approvePasswordReset(client, peninjau, requestId);
     const row = await client.execute(
       "SELECT token_hash, delivery_status, status FROM password_reset_request;",
     );
@@ -752,9 +845,9 @@ describe("approvePasswordReset", () => {
 
   test("persetujuan kedua ditolak, sehingga tidak ada dua token hidup", async () => {
     const requestId = await pendingApproval();
-    await approvePasswordReset(client, operatorId, requestId);
+    await approvePasswordReset(client, peninjau, requestId);
     await expect(
-      approvePasswordReset(client, operatorId, requestId),
+      approvePasswordReset(client, peninjau, requestId),
     ).rejects.toThrow(PasswordResetError);
   });
 
@@ -765,7 +858,7 @@ describe("approvePasswordReset", () => {
       args: [requestId],
     });
     await expect(
-      approvePasswordReset(client, operatorId, requestId),
+      approvePasswordReset(client, peninjau, requestId),
     ).rejects.toThrow("kedaluwarsa");
     const row = await client.execute(
       "SELECT status FROM password_reset_request;",
@@ -775,7 +868,7 @@ describe("approvePasswordReset", () => {
 
   test("permintaan yang tidak ada ditolak", async () => {
     await expect(
-      approvePasswordReset(client, operatorId, "req-tidak-ada"),
+      approvePasswordReset(client, peninjau, "req-tidak-ada"),
     ).rejects.toThrow("tidak ditemukan");
   });
 });

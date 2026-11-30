@@ -653,6 +653,15 @@ fn schema_verified_cache() -> &'static Mutex<HashSet<String>> {
     SCHEMA_VERIFIED.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
+/// Lupakan semua database yang sudah diverifikasi. Dipanggil setelah hub
+/// diganti isi cadangan (T-51): pemeriksaan berikutnya menjalankan
+/// `ensure_schema` lagi bila sentinelnya tidak ada.
+pub(crate) fn lupakan_skema_terverifikasi() {
+    if let Ok(mut verified) = schema_verified_cache().lock() {
+        verified.clear();
+    }
+}
+
 /// Apakah pesan error menandakan skema cloud tertinggal dari kode ini.
 ///
 /// `ensure_schema_current` hanya melihat satu baris sentinel `schema_migration`,
@@ -1719,6 +1728,23 @@ impl TursoClient {
             ),
             Statement::new(
                 "INSERT OR IGNORE INTO app_mail_config (id, provider, is_active, updated_at, updated_by) VALUES ('default', 'resend', 0, datetime('now'), 'rust-bootstrap');",
+                vec![],
+            ),
+            // v49: daftar perangkat dan sakelar cabut (cloud-only,
+            // `perangkat.rs`, temuan T-18). DDL WAJIB identik dengan
+            // `db-migrations.ts`.
+            Statement::new(
+                r#"CREATE TABLE IF NOT EXISTS perangkat_terdaftar (
+                    kode_perangkat TEXT PRIMARY KEY,
+                    nama TEXT NOT NULL DEFAULT '',
+                    platform TEXT NOT NULL DEFAULT '',
+                    operator_terakhir TEXT,
+                    terakhir_terlihat TEXT NOT NULL,
+                    dicabut_pada TEXT,
+                    dicabut_oleh TEXT,
+                    alasan_cabut TEXT,
+                    created_at TEXT NOT NULL
+                );"#,
                 vec![],
             ),
             // Notifikasi grup Telegram (v33, cloud-only, `telegram.rs`). Token
@@ -4017,6 +4043,8 @@ impl TursoClient {
             // dikirim, dan tidak ada Superadmin lain yang bisa menyetujui.
             ("master_operator", "password_recovery_codes", "ALTER TABLE master_operator ADD COLUMN password_recovery_codes TEXT;"),
             ("master_operator", "password_recovery_created_at", "ALTER TABLE master_operator ADD COLUMN password_recovery_created_at TEXT;"),
+            // Langkah TOTP terakhir yang dipakai login (v50, temuan T-26).
+            ("master_operator", "totp_last_step", "ALTER TABLE master_operator ADD COLUMN totp_last_step INTEGER;"),
             ("app_role", "require_totp", "ALTER TABLE app_role ADD COLUMN require_totp INTEGER NOT NULL DEFAULT 0;"),
             // Keamanan absensi per role (schema versi 13): foto bukti wajib dan
             // pembatasan alamat IP. Keduanya nonaktif secara bawaan supaya
@@ -4679,6 +4707,34 @@ impl TursoClient {
             vec![],
         )
         .await?;
+        // Trigger append-only (T-04) dan `jejak_mutasi` (T-21) dari `ensure_sync_pulse`.
+        self.query_one(
+            "INSERT OR IGNORE INTO schema_migration (version, name, applied_at) VALUES (-2045, 'jejak-mutasi-append-only-v1', datetime('now'));",
+            vec![],
+        )
+        .await?;
+        // v49: `perangkat_terdaftar` (T-18).
+        self.query_one(
+            "INSERT OR IGNORE INTO schema_migration (version, name, applied_at) VALUES (49, 'perangkat-terdaftar', datetime('now'));",
+            vec![],
+        )
+        .await?;
+        self.query_one(
+            "INSERT OR IGNORE INTO schema_migration (version, name, applied_at) VALUES (-2046, 'perangkat-terdaftar-v1', datetime('now'));",
+            vec![],
+        )
+        .await?;
+        // v50: `master_operator.totp_last_step` (T-26), lewat `ensure_column`.
+        self.query_one(
+            "INSERT OR IGNORE INTO schema_migration (version, name, applied_at) VALUES (50, 'totp-langkah-terakhir', datetime('now'));",
+            vec![],
+        )
+        .await?;
+        self.query_one(
+            "INSERT OR IGNORE INTO schema_migration (version, name, applied_at) VALUES (-2047, 'totp-langkah-terakhir-v1', datetime('now'));",
+            vec![],
+        )
+        .await?;
 
         Ok(())
     }
@@ -4840,6 +4896,27 @@ impl TursoClient {
                 );"#,
                 vec![],
             ),
+            // Nilai LAMA setiap UPDATE/DELETE pada tabel bernilai tinggi
+            // (`TABEL_JEJAK_MUTASI`, temuan T-21). Diisi trigger, bukan
+            // aplikasi, sehingga tulisan Web, push Rust, dan klien SQL mentah
+            // sama-sama tercatat. Siapa pelakunya hanya sejauh kolom barisnya
+            // sendiri (`dibuat_oleh`, `diubah_oleh`): database tidak mengenal
+            // sesi. Tidak ikut snapshot dan tidak dipangkas.
+            Statement::new(
+                r#"CREATE TABLE IF NOT EXISTS jejak_mutasi (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    table_name TEXT NOT NULL,
+                    entity_key TEXT NOT NULL,
+                    aksi TEXT NOT NULL,
+                    nilai_lama TEXT NOT NULL,
+                    dicatat_pada TEXT NOT NULL
+                );"#,
+                vec![],
+            ),
+            Statement::new(
+                "CREATE INDEX IF NOT EXISTS idx_jejak_mutasi_baris ON jejak_mutasi(table_name, entity_key);",
+                vec![],
+            ),
         ];
         for source in SNAPSHOT_SOURCES {
             let table = source.table;
@@ -4866,6 +4943,25 @@ impl TursoClient {
                     ),
                     vec![],
                 ));
+            }
+            if sync::APPEND_ONLY_TABLES.contains(&table) {
+                if let Some((_, columns)) = sync::snapshot_definition(table) {
+                    for sql in trigger_append_only(table, columns) {
+                        statements.push(Statement::new(sql, vec![]));
+                    }
+                }
+            }
+        }
+        for table in TABEL_JEJAK_MUTASI {
+            if let Some((entity, columns)) = sync::snapshot_definition(table) {
+                for sql in trigger_jejak(table, entity, columns, &[]) {
+                    statements.push(Statement::new(sql, vec![]));
+                }
+            }
+        }
+        for (table, entity, salin, pemicu) in JEJAK_LUAR_SNAPSHOT {
+            for sql in trigger_jejak(table, entity, salin, pemicu) {
+                statements.push(Statement::new(sql, vec![]));
             }
         }
         // Dikirim per rombongan supaya pemasangan ~80 statement DDL ini tidak
@@ -4917,7 +5013,7 @@ impl TursoClient {
                 // Sentinel WAJIB dinaikkan setiap kali ensure_schema menambah
                 // tabel atau kolom — nilainya di sini dan pada INSERT di atas
                 // harus selalu sama.
-                "SELECT COUNT(*) AS total FROM schema_migration WHERE version = -2044;",
+                "SELECT COUNT(*) AS total FROM schema_migration WHERE version = -2047;",
                 vec![],
             )
             .await
@@ -5191,7 +5287,7 @@ impl TursoClient {
     /// masing-masing memakai jamnya sendiri, satu kode bisa lolos di satu
     /// platform dan ditolak di platform lain — dan jam ponsel murah memang
     /// sering meleset. Prinsip yang sama dipakai `time_policy.rs`.
-    async fn database_unix_seconds(&self) -> Result<i64, CommandError> {
+    pub(crate) async fn database_unix_seconds(&self) -> Result<i64, CommandError> {
         self.query_one(
             "SELECT CAST(strftime('%s','now') AS INTEGER) AS now;",
             vec![],
@@ -5372,8 +5468,16 @@ impl TursoClient {
         code: &str,
     ) -> Result<bool, CommandError> {
         let now = self.database_unix_seconds().await?;
-        if verify_totp(&row.secret, code, now, TOTP_WINDOW_ONLINE) {
-            return Ok(true);
+        if let Some(step) = match_totp_step(&row.secret, code, now, TOTP_WINDOW_ONLINE) {
+            // Klaim langkahnya secara atomik (temuan T-26): kode yang sama,
+            // atau kode dari langkah yang lebih lama, tidak bisa dipakai lagi.
+            let klaim = self
+                .query_one(
+                    TOTP_KLAIM_LANGKAH_SQL,
+                    vec![json!(step), json!(operator_id), json!(step)],
+                )
+                .await?;
+            return Ok(klaim.rows_affected == 1);
         }
         let normalized = normalize_recovery_code(code);
         if normalized.len() < 6 {
@@ -7106,7 +7210,12 @@ impl TursoClient {
             vec![json!(role_id)],
         )];
 
-        for p_key in permissions {
+        // Izin khusus Superadmin tidak pernah diberikan ke role lain, sama
+        // dengan `setRolePermissions` di `role-admin.ts` (temuan T-31).
+        for p_key in permissions
+            .iter()
+            .filter(|key| !SUPERADMIN_ONLY_PERMISSIONS.contains(&key.as_str()))
+        {
             stmts.push(Statement::new(
                 "INSERT INTO role_permission (role_id, permission_key, is_allowed, updated_at, updated_by) VALUES (?, ?, 1, datetime('now'), 'system');",
                 vec![json!(role_id), json!(p_key)],
@@ -10996,15 +11105,18 @@ impl TursoClient {
     pub async fn password_reset_approve(
         &self,
         actor_id: i64,
+        actor_is_superadmin: bool,
         request_id: &str,
     ) -> Result<Value, CommandError> {
         let existing = self
             .query_one(
                 r#"SELECT p.id, p.status, p.delivery_status, p.identifier_used,
+                          p.operator_id, COALESCE(r.is_superadmin, 0) AS target_superadmin,
                           COALESCE(m.nama_operator, '') AS nama_operator,
                           CASE WHEN p.expires_at <= datetime('now') THEN 1 ELSE 0 END AS kedaluwarsa
                    FROM password_reset_request p
                    LEFT JOIN master_operator m ON m.id = p.operator_id
+                   LEFT JOIN app_role r ON r.id = m.role_id
                    WHERE p.id = ? LIMIT 1;"#,
                 vec![json!(request_id)],
             )
@@ -11019,6 +11131,27 @@ impl TursoClient {
                 )
             })?;
 
+        let target_operator_id = existing.get("operator_id").and_then(Value::as_i64);
+        let izin_lebih = match target_operator_id {
+            Some(target) if !actor_is_superadmin => self
+                .query_one(RESET_TARGET_IZIN_LEBIH_SQL, vec![json!(target), json!(actor_id)])
+                .await?
+                .to_objects()
+                .into_iter()
+                .next()
+                .and_then(|row| row.get("lebih").and_then(Value::as_i64))
+                == Some(1),
+            _ => false,
+        };
+        if let Some(alasan) = reset_approval_rejection(
+            actor_id,
+            actor_is_superadmin,
+            target_operator_id,
+            existing.get("target_superadmin").and_then(Value::as_i64) == Some(1),
+            izin_lebih,
+        ) {
+            return Err(CommandError::new("RESET_APPROVAL_FORBIDDEN", alasan));
+        }
         if existing.get("status").and_then(Value::as_str) != Some("Menunggu Verifikasi") {
             return Err(CommandError::new(
                 "RESET_REQUEST_NOT_PENDING",
@@ -11900,6 +12033,217 @@ fn urlencoding_minimal(value: &str) -> String {
         .collect()
 }
 
+/// Tabel snapshot bernilai tinggi yang setiap UPDATE/DELETE-nya dicatat ke
+/// `jejak_mutasi` (temuan T-21). Tabel `sync::APPEND_ONLY_TABLES` tidak perlu
+/// ada di sini: perubahannya sudah ditolak database.
+/// Izin yang hanya melekat pada Superadmin dan tidak pernah diberikan ke role
+/// lain. WAJIB sama dengan `SUPERADMIN_ONLY_PERMISSIONS` di
+/// `src/lib/rbac/catalog.ts` (`rbac-migration.test.ts`).
+pub const SUPERADMIN_ONLY_PERMISSIONS: &[&str] = &[
+    "operators.view",
+    "operators.manage",
+    "roles.manage",
+    "payroll.config.manage",
+    "database_backup.export",
+    "database_backup.restore",
+];
+
+const TABEL_JEJAK_MUTASI: &[&str] = &[
+    "master_data",
+    "absensi_harian",
+    "koreksi_admin",
+    "import_offline",
+    "salary_configs",
+    "overtime_tier_rules",
+    "payroll_components",
+    "tax_rules",
+    "bpjs_rules",
+    "payroll_runs",
+    "payroll_items",
+    "keu_akun",
+    "keu_pinjaman",
+    "keu_cicilan",
+    "keu_cicilan_jadwal",
+    "keu_tutup_buku",
+    "hr_pengajuan",
+];
+
+/// Tabel cloud di luar snapshot yang ikut dicatat: (tabel, kolom identitas,
+/// kolom yang disalin ke `nilai_lama`, kolom rahasia yang hanya MEMICU catatan
+/// tanpa disalin). Ganti password atau 2FA tercatat, nilainya tidak.
+const JEJAK_LUAR_SNAPSHOT: &[(&str, &str, &[&str], &[&str])] = &[
+    (
+        "master_operator",
+        "id",
+        &[
+            "id",
+            "kode_operator",
+            "nama_operator",
+            "username",
+            "role",
+            "role_id",
+            "email",
+            "no_hp",
+            "id_karyawan",
+            "totp_enabled",
+            "status",
+        ],
+        &["password_hash", "totp_secret", "totp_recovery_codes", "password_recovery_codes"],
+    ),
+    (
+        "app_role",
+        "id",
+        &[
+            "id",
+            "role_key",
+            "nama_role",
+            "is_superadmin",
+            "status",
+            "require_totp",
+            "require_scan_photo",
+            "require_scan_ip_allowlist",
+        ],
+        &[],
+    ),
+    // Rekening tujuan berkas transfer gaji. Hanya kolom bank yang disalin;
+    // data pribadi lain di `hr_profil` sengaja tidak masuk jejak.
+    (
+        "hr_profil",
+        "id_karyawan",
+        &["id_karyawan", "bank", "no_rekening", "nama_rekening", "keuangan_diubah_oleh"],
+        &[],
+    ),
+    (
+        "app_bank_rekening",
+        "id_rekening",
+        &["id_rekening", "id_bank", "no_rekening", "nama_rekening", "is_aktif", "diubah_oleh"],
+        &[],
+    ),
+];
+
+/// `OLD.a IS NOT NEW.a OR …`: trigger hanya bereaksi bila isi baris benar-benar
+/// berubah. Upsert sync yang menulis ulang nilai yang sama tetap lolos diam.
+fn kondisi_baris_berubah(columns: &[&str]) -> String {
+    columns
+        .iter()
+        .map(|column| format!("OLD.{column} IS NOT NEW.{column}"))
+        .collect::<Vec<_>>()
+        .join(" OR ")
+}
+
+/// Penjaga tabel append-only (temuan T-04): koreksi selalu lewat baris
+/// pembalik, jadi UPDATE yang mengubah isi dan DELETE ditolak database untuk
+/// SEMUA jalur tulis, termasuk klien SQL dengan token.
+///
+/// ponytail: pemegang token penuh tetap bisa `DROP TRIGGER`, `DROP TABLE`, atau
+/// `INSERT OR REPLACE` (REPLACE tidak memicu trigger DELETE tanpa
+/// `recursive_triggers`). Ini menutup salah tulis dan suntingan iseng, bukan
+/// pagar mutlak; pagar mutlak butuh token tanpa hak DDL per tabel, yang belum
+/// disediakan sqld maupun Turso.
+fn trigger_append_only(table: &str, columns: &[&str]) -> [String; 2] {
+    let berubah = kondisi_baris_berubah(columns);
+    [
+        format!(
+            r#"CREATE TRIGGER IF NOT EXISTS trg_append_only_{table}_upd
+            BEFORE UPDATE ON {table}
+            WHEN {berubah}
+            BEGIN
+              SELECT RAISE(ABORT, 'APPEND_ONLY: baris {table} tidak boleh diubah; koreksi lewat baris pembalik.');
+            END;"#
+        ),
+        format!(
+            r#"CREATE TRIGGER IF NOT EXISTS trg_append_only_{table}_del
+            BEFORE DELETE ON {table}
+            BEGIN
+              SELECT RAISE(ABORT, 'APPEND_ONLY: baris {table} tidak boleh dihapus; koreksi lewat baris pembalik.');
+            END;"#
+        ),
+    ]
+}
+
+/// Pembaruan rutin yang bukan suntingan dan tidak perlu dicatat: scan pulang
+/// pertama mengisi `jam_pulang` tanpa menyentuh `jam_masuk`. Tanpa ini setiap
+/// hari kerja menambah satu catatan per orang.
+fn pengecualian_rutin(table: &str) -> &'static str {
+    match table {
+        "absensi_harian" => {
+            " AND NOT (COALESCE(TRIM(OLD.jam_pulang), '') = '' AND COALESCE(TRIM(NEW.jam_pulang), '') <> '' AND OLD.jam_masuk IS NEW.jam_masuk)"
+        }
+        _ => "",
+    }
+}
+
+/// `json_object('a', OLD.a, …)`. Dipecah per 60 kolom dan digabung `json_patch`
+/// karena satu panggilan fungsi SQLite dibatasi 127 argumen.
+fn json_baris_lama(columns: &[&str]) -> String {
+    columns
+        .chunks(60)
+        .map(|chunk| {
+            let pasangan = chunk
+                .iter()
+                .map(|column| format!("'{column}', OLD.{column}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("json_object({pasangan})")
+        })
+        .reduce(|kiri, kanan| format!("json_patch({kiri}, {kanan})"))
+        .unwrap_or_else(|| "'{}'".to_owned())
+}
+
+/// Trigger `jejak_mutasi` untuk satu tabel: nilai lama setiap UPDATE yang
+/// mengubah isi dan setiap DELETE.
+fn trigger_jejak(table: &str, entity: &str, salin: &[&str], pemicu: &[&str]) -> [String; 2] {
+    let semua = salin.iter().chain(pemicu).copied().collect::<Vec<_>>();
+    let berubah = kondisi_baris_berubah(&semua);
+    let rutin = pengecualian_rutin(table);
+    let lama = json_baris_lama(salin);
+    [
+        format!(
+            r#"CREATE TRIGGER IF NOT EXISTS trg_jejak_{table}_upd
+            AFTER UPDATE ON {table}
+            WHEN ({berubah}){rutin}
+            BEGIN
+              INSERT INTO jejak_mutasi (table_name, entity_key, aksi, nilai_lama, dicatat_pada)
+              VALUES ('{table}', CAST(OLD.{entity} AS TEXT), 'UPDATE', {lama}, datetime('now'));
+            END;"#
+        ),
+        format!(
+            r#"CREATE TRIGGER IF NOT EXISTS trg_jejak_{table}_del
+            AFTER DELETE ON {table}
+            BEGIN
+              INSERT INTO jejak_mutasi (table_name, entity_key, aksi, nilai_lama, dicatat_pada)
+              VALUES ('{table}', CAST(OLD.{entity} AS TEXT), 'DELETE', {lama}, datetime('now'));
+            END;"#
+        ),
+    ]
+}
+
+/// Siapa yang boleh menyetujui pemulihan (temuan T-24). Kembar
+/// `resetApprovalRejection` di `password-reset.ts`, diuji dengan vektor yang sama.
+pub(crate) fn reset_approval_rejection(
+    actor_id: i64,
+    actor_is_superadmin: bool,
+    target_operator_id: Option<i64>,
+    target_is_superadmin: bool,
+    target_has_extra_permission: bool,
+) -> Option<&'static str> {
+    if target_operator_id == Some(actor_id) {
+        return Some("Pengajuan untuk akun Anda sendiri harus disetujui peninjau lain.");
+    }
+    if target_is_superadmin && !actor_is_superadmin {
+        return Some("Hanya Superadmin yang boleh menyetujui pemulihan akun Superadmin.");
+    }
+    if target_has_extra_permission && !actor_is_superadmin {
+        return Some("Akun ini memegang izin yang tidak Anda miliki. Pemulihannya harus disetujui peninjau dengan izin setara atau Superadmin.");
+    }
+    None
+}
+
+/// `1` bila role akun target (`?` pertama) mengizinkan sesuatu yang tidak
+/// diizinkan role aktor (`?` kedua). Kembar `RESET_TARGET_IZIN_LEBIH_SQL` di
+/// `password-reset.ts`.
+const RESET_TARGET_IZIN_LEBIH_SQL: &str = "SELECT EXISTS(SELECT 1 FROM role_permission t WHERE t.role_id = (SELECT role_id FROM master_operator WHERE id = ?) AND t.is_allowed = 1 AND NOT EXISTS (SELECT 1 FROM role_permission a WHERE a.role_id = (SELECT role_id FROM master_operator WHERE id = ?) AND a.permission_key = t.permission_key AND a.is_allowed = 1)) AS lebih;";
+
 const TOTP_STEP_SECONDS: i64 = 30;
 const TOTP_DIGITS: u32 = 6;
 /// Toleransi langkah waktu saat verifikasi. Sempit ketika waktunya diambil dari
@@ -11990,12 +12334,29 @@ pub fn generate_totp(secret_base32: &str, unix_seconds: i64) -> Option<String> {
 /// menemukan kecocokan, supaya lama pemrosesan tidak membocorkan posisi
 /// langkah waktu yang cocok.
 pub fn verify_totp(secret_base32: &str, code: &str, unix_seconds: i64, window: i64) -> bool {
+    match_totp_step(secret_base32, code, unix_seconds, window).is_some()
+}
+
+/// Klaim langkah TOTP saat login: berhasil (1 baris) hanya bila langkahnya
+/// lebih baru dari yang terakhir dipakai. Kembar `TOTP_KLAIM_LANGKAH_SQL` di
+/// `server/auth/two-factor.ts`.
+const TOTP_KLAIM_LANGKAH_SQL: &str = "UPDATE master_operator SET totp_last_step = ? WHERE id = ? AND COALESCE(totp_last_step, -1) < ?;";
+
+/// Langkah (counter) TOTP yang cocok dengan `code`, atau `None`. Seluruh
+/// jendela tetap diperiksa supaya lama prosesnya tidak bergantung pada langkah
+/// mana yang cocok. Cermin `matchTotpStep` di `security/totp.ts`.
+pub fn match_totp_step(
+    secret_base32: &str,
+    code: &str,
+    unix_seconds: i64,
+    window: i64,
+) -> Option<i64> {
     let clean: String = code.chars().filter(char::is_ascii_digit).collect();
     if clean.len() != TOTP_DIGITS as usize {
-        return false;
+        return None;
     }
     let center = unix_seconds.div_euclid(TOTP_STEP_SECONDS);
-    let mut matched = false;
+    let mut matched = None;
     for offset in -window..=window {
         let counter = center + offset;
         if counter < 0 {
@@ -12008,7 +12369,7 @@ pub fn verify_totp(secret_base32: &str, code: &str, unix_seconds: i64, window: i
                 difference |= left ^ right;
             }
             if difference == 0 {
-                matched = true;
+                matched = Some(counter);
             }
         }
     }
@@ -12118,7 +12479,7 @@ pub fn verify_password(password: &str, stored_hash: &str) -> bool {
             return false;
         };
 
-        if iterations < 1_000 {
+        if iterations < MIN_PBKDF2_ITERATIONS {
             return false;
         }
 
@@ -12141,9 +12502,15 @@ pub fn verify_password(password: &str, stored_hash: &str) -> bool {
         }
     }
 
-    // Fallback legacy plaintext
-    stored_hash == password
+    // Selain PBKDF2/Argon2 selalu ditolak (temuan T-23). Dulu nilai tersimpan
+    // dibandingkan sebagai teks polos; akun seperti itu dipulihkan lewat Lupa
+    // Password. Cermin `verifyPassword` di `auth/password.ts`.
+    false
 }
+
+/// Iterasi PBKDF2 minimum yang masih diterima. Sama dengan
+/// `MIN_PASSWORD_ITERATIONS` di `auth/password.ts`.
+pub const MIN_PBKDF2_ITERATIONS: u32 = 100_000;
 
 pub fn hash_password_pbkdf2_with_iterations(password: &str, iterations: u32) -> String {
     use rand_core::{OsRng, RngCore};
@@ -12259,6 +12626,12 @@ mod tests {
         assert!(!verify_totp(secret, "", now, TOTP_WINDOW_ONLINE));
         let berspasi = format!("{} {}", &code[0..3], &code[3..]);
         assert!(verify_totp(secret, &berspasi, now, TOTP_WINDOW_ONLINE));
+
+        // Langkah yang dikembalikan untuk klaim anti pakai-ulang (T-26).
+        let langkah = now.div_euclid(TOTP_STEP_SECONDS);
+        assert_eq!(match_totp_step(secret, &code, now, TOTP_WINDOW_ONLINE), Some(langkah));
+        assert_eq!(match_totp_step(secret, &sebelum, now, TOTP_WINDOW_ONLINE), Some(langkah - 1));
+        assert_eq!(match_totp_step(secret, &meleset, now, TOTP_WINDOW_ONLINE), None);
     }
 
     #[test]
@@ -12675,6 +13048,99 @@ mod tests {
         });
     }
 
+    /// Penjaga append-only (T-04) dan `jejak_mutasi` (T-21). SQLite baru
+    /// memeriksa kolom `OLD.x` di badan trigger saat statement pemicunya
+    /// disiapkan, jadi setiap tabel yang diawasi diuji dengan UPDATE dan DELETE
+    /// kosong: satu kolom salah eja akan mematahkan SEMUA tulisan ke tabelnya.
+    #[test]
+    fn penjaga_append_only_dan_jejak_mutasi() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime uji");
+        runtime.block_on(async {
+            let dir = tempfile::tempdir().expect("direktori sementara");
+            let hub = dir.path().join("hub.db");
+            let client = TursoClient::local_file(
+                Url::parse(LOCAL_FILE_ORIGIN).expect("origin lokal"),
+                &hub,
+                Client::new(),
+            );
+            client.ensure_schema().await.expect("provisioning lokal");
+            let connection = rusqlite::Connection::open(&hub).expect("buka hub");
+
+            let diawasi = TABEL_JEJAK_MUTASI
+                .iter()
+                .chain(sync::APPEND_ONLY_TABLES)
+                .map(|table| {
+                    let (entity, _) = sync::snapshot_definition(table)
+                        .unwrap_or_else(|| panic!("{table} bukan tabel snapshot"));
+                    (*table, entity)
+                })
+                .chain(JEJAK_LUAR_SNAPSHOT.iter().map(|(table, entity, ..)| (*table, *entity)));
+            for (table, kolom) in diawasi {
+                connection
+                    .execute_batch(&format!(
+                        "UPDATE {table} SET {kolom} = {kolom} WHERE 0; DELETE FROM {table} WHERE 0;"
+                    ))
+                    .unwrap_or_else(|error| panic!("trigger {table} tidak terkompilasi: {error}"));
+            }
+            let trigger = |pola: &str| -> i64 {
+                connection
+                    .query_row(
+                        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND name LIKE ?;",
+                        [pola],
+                        |row| row.get(0),
+                    )
+                    .expect("hitung trigger")
+            };
+            assert_eq!(trigger("trg_append_only_%") as usize, sync::APPEND_ONLY_TABLES.len() * 2);
+            assert_eq!(
+                trigger("trg_jejak_%") as usize,
+                (TABEL_JEJAK_MUTASI.len() + JEJAK_LUAR_SNAPSHOT.len()) * 2
+            );
+
+            // Append-only: upsert identik dari sync lolos, perubahan dan hapus ditolak.
+            let jurnal = "INSERT INTO keu_jurnal (id_jurnal, tanggal, seri, nomor_urut, nomor, keterangan, sumber, dibuat_oleh)
+                 VALUES ('j-1', '2026-10-13', 'WEB', 1, 'JU/2026/WEB/0001', 'Uji', 'Manual', 'a')";
+            connection.execute_batch(&format!("{jurnal};")).expect("jurnal");
+            connection
+                .execute_batch(&format!(
+                    "{jurnal} ON CONFLICT(id_jurnal) DO UPDATE SET keterangan = excluded.keterangan;"
+                ))
+                .expect("upsert identik tetap lolos");
+            for sql in [
+                "UPDATE keu_jurnal SET keterangan = 'diubah' WHERE id_jurnal = 'j-1';",
+                "DELETE FROM keu_jurnal WHERE id_jurnal = 'j-1';",
+            ] {
+                let error = connection.execute_batch(sql).expect_err(sql);
+                assert!(error.to_string().contains("APPEND_ONLY"), "{sql}: {error}");
+            }
+
+            // Jejak rekening: ganti rekening mencatat nomor lama, tulis ulang
+            // nilai sama tidak; kolom pribadi di luar daftar tidak disalin.
+            connection
+                .execute_batch(
+                    "INSERT INTO hr_profil (id_karyawan, nik, bank, no_rekening, nama_rekening)
+                     VALUES ('EMP-1', '3201', 'BCA', '1234567890', 'Budi');
+                     UPDATE hr_profil SET no_rekening = no_rekening WHERE id_karyawan = 'EMP-1';
+                     UPDATE hr_profil SET no_rekening = '9999999999', keuangan_diubah_oleh = 'op-2' WHERE id_karyawan = 'EMP-1';",
+                )
+                .expect("ganti rekening");
+            let (jumlah, aksi, lama): (i64, String, String) = connection
+                .query_row(
+                    "SELECT COUNT(*), MAX(aksi), MAX(nilai_lama)
+                       FROM jejak_mutasi WHERE table_name = 'hr_profil' AND entity_key = 'EMP-1';",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .expect("jejak");
+            assert_eq!((jumlah, aksi.as_str()), (1, "UPDATE"));
+            let lama: Value = serde_json::from_str(&lama).expect("json");
+            assert_eq!(lama["no_rekening"], json!("1234567890"));
+            assert!(lama.get("nik").is_none(), "data pribadi ikut tersalin");
+        });
+    }
+
     /// Database bersentinel `-2030` (v34) menerima tabel pembayaran upah dan
     /// kolom `drv_laporan.lokasi_palsu` lewat `ensure_schema_current`.
     #[test]
@@ -12696,8 +13162,9 @@ mod tests {
                 .execute_batch(
                     "DROP TABLE drv_upah_bayar;
                      DROP TABLE drv_upah_bayar_baris;
+                     DROP TRIGGER IF EXISTS trg_jejak_drv_laporan_upd; DROP TRIGGER IF EXISTS trg_jejak_drv_laporan_del; DROP TRIGGER IF EXISTS trg_append_only_drv_laporan_upd; DROP TRIGGER IF EXISTS trg_append_only_drv_laporan_del;
                      ALTER TABLE drv_laporan DROP COLUMN lokasi_palsu;
-                     DELETE FROM schema_migration WHERE version IN (35, 36, -2031, -2032, -2033, -2034, -2035, -2036, -2037, -2038, -2039, -2040, -2041, -2042, -2043, -2044);",
+                     DELETE FROM schema_migration WHERE version IN (35, 36, -2031, -2032, -2033, -2034, -2035, -2036, -2037, -2038, -2039, -2040, -2041, -2042, -2043, -2044, -2045, -2046, -2047);",
                 )
                 .expect("siapkan database lama");
 
@@ -12734,13 +13201,14 @@ mod tests {
             connection
                 .execute_batch(
                     "DROP INDEX idx_hr_pengajuan_tukar;
+                     DROP TRIGGER IF EXISTS trg_jejak_hr_pengajuan_upd; DROP TRIGGER IF EXISTS trg_jejak_hr_pengajuan_del; DROP TRIGGER IF EXISTS trg_append_only_hr_pengajuan_upd; DROP TRIGGER IF EXISTS trg_append_only_hr_pengajuan_del;
                      ALTER TABLE hr_pengajuan DROP COLUMN jam_mulai;
                      ALTER TABLE hr_pengajuan DROP COLUMN jam_selesai;
                      ALTER TABLE hr_pengajuan DROP COLUMN id_karyawan_tukar;
                      ALTER TABLE hr_pengajuan DROP COLUMN id_shift_asal;
                      ALTER TABLE hr_pengajuan DROP COLUMN id_shift_tukar;
                      DELETE FROM hr_jenis_pengajuan WHERE id_jenis IN ('jns-lembur', 'jns-tukar-shift', 'jns-dinas-luar');
-                     DELETE FROM schema_migration WHERE version IN (38, 39, -2034, -2035, -2036, -2037, -2038, -2039, -2040, -2041, -2042, -2043, -2044);",
+                     DELETE FROM schema_migration WHERE version IN (38, 39, -2034, -2035, -2036, -2037, -2038, -2039, -2040, -2041, -2042, -2043, -2044, -2045, -2046, -2047);",
                 )
                 .expect("siapkan database lama");
 
@@ -12780,11 +13248,13 @@ mod tests {
                     "DROP TABLE hr_reimburse_bayar;
                      DROP TABLE hr_reimburse_bayar_baris;
                      ALTER TABLE hr_jenis_pengajuan DROP COLUMN batas_bulanan;
+                     DROP TRIGGER IF EXISTS trg_jejak_hr_pengajuan_upd; DROP TRIGGER IF EXISTS trg_jejak_hr_pengajuan_del; DROP TRIGGER IF EXISTS trg_append_only_hr_pengajuan_upd; DROP TRIGGER IF EXISTS trg_append_only_hr_pengajuan_del;
                      ALTER TABLE hr_pengajuan DROP COLUMN nominal;
+                     DROP TRIGGER IF EXISTS trg_jejak_hr_pengajuan_keputusan_upd; DROP TRIGGER IF EXISTS trg_jejak_hr_pengajuan_keputusan_del; DROP TRIGGER IF EXISTS trg_append_only_hr_pengajuan_keputusan_upd; DROP TRIGGER IF EXISTS trg_append_only_hr_pengajuan_keputusan_del;
                      ALTER TABLE hr_pengajuan_keputusan DROP COLUMN nominal_disetujui;
                      DELETE FROM hr_jenis_pengajuan WHERE kelompok = 'Reimburse';
                      DELETE FROM keu_akun WHERE id_akun = 'akun-beban-reimburse';
-                     DELETE FROM schema_migration WHERE version IN (39, -2035, -2036, -2037, -2038, -2039, -2040, -2041, -2042, -2043, -2044);",
+                     DELETE FROM schema_migration WHERE version IN (39, -2035, -2036, -2037, -2038, -2039, -2040, -2041, -2042, -2043, -2044, -2045, -2046, -2047);",
                 )
                 .expect("siapkan database lama");
 
@@ -12933,8 +13403,9 @@ mod tests {
                 .execute_batch(
                     "DROP TABLE hr_sp; DROP TABLE hr_keluar; DROP TABLE hr_keluar_rincian;
                      DROP TABLE hr_keluar_alasan;
+                     DROP TRIGGER IF EXISTS trg_jejak_master_data_upd; DROP TRIGGER IF EXISTS trg_jejak_master_data_del; DROP TRIGGER IF EXISTS trg_append_only_master_data_upd; DROP TRIGGER IF EXISTS trg_append_only_master_data_del;
                      ALTER TABLE master_data DROP COLUMN id_keluar;
-                     DELETE FROM schema_migration WHERE version IN (40, -2036, -2037, -2038, -2039, -2040, -2041, -2042, -2043, -2044);",
+                     DELETE FROM schema_migration WHERE version IN (40, -2036, -2037, -2038, -2039, -2040, -2041, -2042, -2043, -2044, -2045, -2046, -2047);",
                 )
                 .expect("siapkan database lama");
 
@@ -13165,7 +13636,7 @@ mod tests {
                     "DROP TABLE hr_kinerja_template; DROP TABLE hr_kinerja_aspek;
                      DROP TABLE hr_kinerja_jabatan; DROP TABLE hr_kinerja_penilaian;
                      DROP TABLE hr_kinerja_nilai; DROP TABLE hr_kinerja_keputusan;
-                     DELETE FROM schema_migration WHERE version IN (41, -2037, -2038, -2039, -2040, -2041, -2042, -2043, -2044);",
+                     DELETE FROM schema_migration WHERE version IN (41, -2037, -2038, -2039, -2040, -2041, -2042, -2043, -2044, -2045, -2046, -2047);",
                 )
                 .expect("siapkan database lama");
 
@@ -13213,7 +13684,7 @@ mod tests {
                 .execute_batch(
                     "DROP TABLE hr_lowongan; DROP TABLE hr_pelamar; DROP TABLE hr_pelamar_tahap;
                      DROP TABLE hr_pelamar_berkas; DROP TABLE hr_pelatihan; DROP TABLE hr_pelatihan_peserta;
-                     DELETE FROM schema_migration WHERE version IN (42, -2038, -2039, -2040, -2041, -2042, -2043, -2044);",
+                     DELETE FROM schema_migration WHERE version IN (42, -2038, -2039, -2040, -2041, -2042, -2043, -2044, -2045, -2046, -2047);",
                 )
                 .expect("siapkan database lama");
 
@@ -13263,7 +13734,7 @@ mod tests {
                      ALTER TABLE hr_pelatihan DROP COLUMN id_rencana;
                      INSERT INTO hr_pelatihan (id_pelatihan, nama, tanggal_mulai, tanggal_selesai, biaya, dicatat_oleh)
                        VALUES ('plt-lama', 'K3 Dasar', '2026-03-02', '2026-03-03', 1500000, 'hrd');
-                     DELETE FROM schema_migration WHERE version IN (43, -2039, -2040, -2041, -2042, -2043, -2044);",
+                     DELETE FROM schema_migration WHERE version IN (43, -2039, -2040, -2041, -2042, -2043, -2044, -2045, -2046, -2047);",
                 )
                 .expect("siapkan database lama");
 
@@ -13315,7 +13786,7 @@ mod tests {
             connection
                 .execute_batch(
                     "DROP TABLE app_bank; DROP TABLE app_bank_rekening; DROP TABLE app_bank_format;
-                     DELETE FROM schema_migration WHERE version IN (44, -2040, -2041, -2042, -2043, -2044);",
+                     DELETE FROM schema_migration WHERE version IN (44, -2040, -2041, -2042, -2043, -2044, -2045, -2046, -2047);",
                 )
                 .expect("siapkan database lama");
 
@@ -13344,7 +13815,7 @@ mod tests {
             connection
                 .execute_batch(
                     "UPDATE app_bank SET nama = 'Bank BCA', kode = NULL WHERE id_bank = 'bnk-014';
-                     DELETE FROM schema_migration WHERE version IN (44, -2040, -2041, -2042, -2043, -2044);",
+                     DELETE FROM schema_migration WHERE version IN (44, -2040, -2041, -2042, -2043, -2044, -2045, -2046, -2047);",
                 )
                 .expect("sunting bank bawaan");
             client.ensure_schema_current().await.expect("skema dijalankan ulang");
@@ -13398,8 +13869,9 @@ mod tests {
                      DELETE FROM bpjs_rules WHERE component_code = 'JHT_EMP';
                      INSERT INTO bpjs_rules (id, component_code, component_name, rate_percentage, wage_cap, effective_date)
                        VALUES ('bpjs-jht-emp', 'JHT_EMP', 'JHT Karyawan', 2.0, NULL, '2024-01-01');
+                     DROP TRIGGER IF EXISTS trg_jejak_payroll_components_upd; DROP TRIGGER IF EXISTS trg_jejak_payroll_components_del; DROP TRIGGER IF EXISTS trg_append_only_payroll_components_upd; DROP TRIGGER IF EXISTS trg_append_only_payroll_components_del;
                      ALTER TABLE payroll_components DROP COLUMN dasar_bpjs;
-                     DELETE FROM schema_migration WHERE version IN (45, -2041, -2042, -2043, -2044);",
+                     DELETE FROM schema_migration WHERE version IN (45, -2041, -2042, -2043, -2044, -2045, -2046, -2047);",
                 )
                 .expect("siapkan database lama");
 
@@ -13511,9 +13983,11 @@ mod tests {
 
             connection
                 .execute_batch(
-                    "ALTER TABLE payroll_components DROP COLUMN basis_persen;
+                    "DROP TRIGGER IF EXISTS trg_jejak_payroll_components_upd; DROP TRIGGER IF EXISTS trg_jejak_payroll_components_del; DROP TRIGGER IF EXISTS trg_append_only_payroll_components_upd; DROP TRIGGER IF EXISTS trg_append_only_payroll_components_del;
+                     ALTER TABLE payroll_components DROP COLUMN basis_persen;
+                     DROP TRIGGER IF EXISTS trg_jejak_master_data_upd; DROP TRIGGER IF EXISTS trg_jejak_master_data_del; DROP TRIGGER IF EXISTS trg_append_only_master_data_upd; DROP TRIGGER IF EXISTS trg_append_only_master_data_del;
                      ALTER TABLE master_data DROP COLUMN created_at;
-                     DELETE FROM schema_migration WHERE version IN (48, -2044);",
+                     DELETE FROM schema_migration WHERE version IN (48, -2044, -2045, -2046, -2047);",
                 )
                 .expect("siapkan database v47");
 
@@ -13611,11 +14085,12 @@ mod tests {
                     "DROP TABLE hr_cabang; DROP TABLE hr_divisi; DROP TABLE hr_divisi_nama;
                      DROP TABLE hr_jabatan; DROP TABLE hr_kontrak; DROP TABLE hr_profil;
                      DROP TABLE hr_dokumen_jenis; DROP TABLE hr_dokumen; DROP TABLE hr_dokumen_berkas;
+                     DROP TRIGGER IF EXISTS trg_jejak_master_data_upd; DROP TRIGGER IF EXISTS trg_jejak_master_data_del; DROP TRIGGER IF EXISTS trg_append_only_master_data_upd; DROP TRIGGER IF EXISTS trg_append_only_master_data_del;
                      ALTER TABLE master_data DROP COLUMN id_cabang;
                      ALTER TABLE master_data DROP COLUMN id_divisi;
                      ALTER TABLE master_data DROP COLUMN id_jabatan;
                      ALTER TABLE master_data DROP COLUMN id_atasan;
-                     DELETE FROM schema_migration WHERE version IN (36, -2032, -2033, -2034, -2035, -2036, -2037, -2038, -2039, -2040, -2041, -2042, -2043, -2044);
+                     DELETE FROM schema_migration WHERE version IN (36, -2032, -2033, -2034, -2035, -2036, -2037, -2038, -2039, -2040, -2041, -2042, -2043, -2044, -2045, -2046, -2047);
                      INSERT INTO master_data (id_unik, kode_karyawan, nama, divisi, jabatan_status, id_shift) VALUES
                        ('K1', 'K1', 'Ana', 'Gudang', 'Staff', 1),
                        ('K2', 'K2', 'Budi', ' gudang ', '-', 1);
@@ -13688,7 +14163,7 @@ mod tests {
                 .execute_batch(
                     "DROP TABLE personil_wajah;
                      ALTER TABLE absensi_foto DROP COLUMN wajah_vonis;
-                     DELETE FROM schema_migration WHERE version IN (-2015, -2016, -2017, -2018, -2019, -2020, -2021, -2022, -2023, -2024, -2025, -2026, -2027, -2028, -2029, -2030, -2031, -2032, -2033, -2034, -2035, -2036, -2037, -2038, -2039, -2040, -2041, -2042, -2043, -2044);",
+                     DELETE FROM schema_migration WHERE version IN (-2015, -2016, -2017, -2018, -2019, -2020, -2021, -2022, -2023, -2024, -2025, -2026, -2027, -2028, -2029, -2030, -2031, -2032, -2033, -2034, -2035, -2036, -2037, -2038, -2039, -2040, -2041, -2042, -2043, -2044, -2045, -2046, -2047);",
                 )
                 .expect("siapkan database lama");
 
@@ -13728,7 +14203,7 @@ mod tests {
                      DROP TABLE inventory_barang;
                      DROP TABLE inventory_mutasi;
                      DROP TABLE inventory_unit;
-                     DELETE FROM schema_migration WHERE version IN (-2016, -2017, -2018, -2019, -2020, -2021, -2022, -2023, -2024, -2025, -2026, -2027, -2028, -2029, -2030, -2031, -2032, -2033, -2034, -2035, -2036, -2037, -2038, -2039, -2040, -2041, -2042, -2043, -2044);",
+                     DELETE FROM schema_migration WHERE version IN (-2016, -2017, -2018, -2019, -2020, -2021, -2022, -2023, -2024, -2025, -2026, -2027, -2028, -2029, -2030, -2031, -2032, -2033, -2034, -2035, -2036, -2037, -2038, -2039, -2040, -2041, -2042, -2043, -2044, -2045, -2046, -2047);",
                 )
                 .expect("siapkan database lama");
 
@@ -13767,7 +14242,7 @@ mod tests {
                     "DROP TABLE keu_akun;
                      DROP TABLE keu_jurnal;
                      DROP TABLE keu_jurnal_baris;
-                     DELETE FROM schema_migration WHERE version IN (-2017, -2018, -2019, -2020, -2021, -2022, -2023, -2024, -2025, -2026, -2027, -2028, -2029, -2030, -2031, -2032, -2033, -2034, -2035, -2036, -2037, -2038, -2039, -2040, -2041, -2042, -2043, -2044);",
+                     DELETE FROM schema_migration WHERE version IN (-2017, -2018, -2019, -2020, -2021, -2022, -2023, -2024, -2025, -2026, -2027, -2028, -2029, -2030, -2031, -2032, -2033, -2034, -2035, -2036, -2037, -2038, -2039, -2040, -2041, -2042, -2043, -2044, -2045, -2046, -2047);",
                 )
                 .expect("siapkan database lama");
 
@@ -13807,7 +14282,7 @@ mod tests {
                     "DROP TABLE keu_pinjaman;
                      DROP TABLE keu_pinjaman_mutasi;
                      DROP TABLE keu_pinjaman_tunda;
-                     DELETE FROM schema_migration WHERE version IN (-2018, -2019, -2020, -2021, -2022, -2023, -2024, -2025, -2026, -2027, -2028, -2029, -2030, -2031, -2032, -2033, -2034, -2035, -2036, -2037, -2038, -2039, -2040, -2041, -2042, -2043, -2044);",
+                     DELETE FROM schema_migration WHERE version IN (-2018, -2019, -2020, -2021, -2022, -2023, -2024, -2025, -2026, -2027, -2028, -2029, -2030, -2031, -2032, -2033, -2034, -2035, -2036, -2037, -2038, -2039, -2040, -2041, -2042, -2043, -2044, -2045, -2046, -2047);",
                 )
                 .expect("siapkan database lama");
 
@@ -13844,7 +14319,7 @@ mod tests {
             connection
                 .execute_batch(
                     "DROP TABLE keu_tutup_buku;
-                     DELETE FROM schema_migration WHERE version IN (-2019, -2020, -2021, -2022, -2023, -2024, -2025, -2026, -2027, -2028, -2029, -2030, -2031, -2032, -2033, -2034, -2035, -2036, -2037, -2038, -2039, -2040, -2041, -2042, -2043, -2044);",
+                     DELETE FROM schema_migration WHERE version IN (-2019, -2020, -2021, -2022, -2023, -2024, -2025, -2026, -2027, -2028, -2029, -2030, -2031, -2032, -2033, -2034, -2035, -2036, -2037, -2038, -2039, -2040, -2041, -2042, -2043, -2044, -2045, -2046, -2047);",
                 )
                 .expect("siapkan database lama");
 
@@ -13882,7 +14357,7 @@ mod tests {
                     "ALTER TABLE tbl_shift DROP COLUMN hari_kerja;
                      INSERT INTO tbl_shift (kode_shift, nama_shift, jam_masuk, jam_pulang, jam_kerja_normal_menit)
                      VALUES (77, 'Lama', '07:00', '15:00', 480);
-                     DELETE FROM schema_migration WHERE version IN (-2020, -2021, -2022, -2023, -2024, -2025, -2026, -2027, -2028, -2029, -2030, -2031, -2032, -2033, -2034, -2035, -2036, -2037, -2038, -2039, -2040, -2041, -2042, -2043, -2044);",
+                     DELETE FROM schema_migration WHERE version IN (-2020, -2021, -2022, -2023, -2024, -2025, -2026, -2027, -2028, -2029, -2030, -2031, -2032, -2033, -2034, -2035, -2036, -2037, -2038, -2039, -2040, -2041, -2042, -2043, -2044, -2045, -2046, -2047);",
                 )
                 .expect("siapkan database lama");
 
@@ -14438,18 +14913,47 @@ mod tests {
     }
 
     #[test]
-    fn test_pbkdf2_hash_and_verify() {
-        let password = "MySecretPassword123!";
-        let hash = hash_password_pbkdf2_with_iterations(password, 1_000);
-        assert!(hash.starts_with("pbkdf2-sha256$1000$"));
-        assert!(verify_password(password, &hash));
-        assert!(!verify_password("WrongPassword", &hash));
+    fn reset_approval_rejection_matches_web_vectors() {
+        // (actor_id, actor_super, target_id, target_super, izin_lebih, ditolak)
+        let kasus = [
+            (5, false, Some(7), false, false, false),
+            (5, false, Some(5), false, false, true),
+            (5, true, Some(5), true, false, true),
+            (5, false, Some(7), true, false, true),
+            (5, true, Some(7), true, false, false),
+            (5, false, None, false, false, false),
+            (5, false, Some(7), false, true, true),
+            (5, true, Some(7), false, true, false),
+        ];
+        for (actor, actor_super, target, target_super, lebih, ditolak) in kasus {
+            assert_eq!(
+                reset_approval_rejection(actor, actor_super, target, target_super, lebih)
+                    .is_some(),
+                ditolak,
+                "aktor {actor}/{actor_super} → target {target:?}/{target_super}/{lebih}"
+            );
+        }
     }
 
     #[test]
-    fn test_legacy_plaintext_verify() {
-        assert!(verify_password("plaintext123", "plaintext123"));
+    fn test_pbkdf2_hash_and_verify() {
+        let password = "MySecretPassword123!";
+        let hash = hash_password_pbkdf2_with_iterations(password, MIN_PBKDF2_ITERATIONS);
+        assert!(hash.starts_with("pbkdf2-sha256$100000$"));
+        assert!(verify_password(password, &hash));
+        assert!(!verify_password("WrongPassword", &hash));
+        // Di bawah batas minimum ditolak, sama dengan `verifyPassword` TS.
+        let lemah = hash_password_pbkdf2_with_iterations(password, 1_000);
+        assert!(!verify_password(password, &lemah));
+    }
+
+    #[test]
+    /// Temuan T-23: nilai tersimpan yang bukan hash tidak pernah dibandingkan
+    /// sebagai teks polos. Vektor sama dengan `rbac-migration.test.ts`.
+    fn password_teks_polos_tersimpan_ditolak() {
+        assert!(!verify_password("plaintext123", "plaintext123"));
         assert!(!verify_password("plaintext123", "different"));
+        assert!(!verify_password("", ""));
     }
 
     #[test]

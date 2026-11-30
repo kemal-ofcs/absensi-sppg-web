@@ -12,6 +12,8 @@ import {
 } from "@/lib/server/http/api-response";
 import { assertSameOriginMutation } from "@/lib/server/http/request-security";
 import { cancelMutation } from "@/lib/services/inventory";
+import { tolakBatalSendiri } from "@/lib/services/pemisahan-tugas";
+import { PENCATAT_MUTASI_INVENTARIS_SQL } from "@/lib/validations/pemisahan-tugas";
 
 export const runtime = "nodejs";
 
@@ -31,6 +33,13 @@ export async function POST(request: NextRequest) {
         400,
       );
     }
+    // T-39: catatan tidak dibatalkan pencatatnya sendiri.
+    await tolakBatalSendiri(
+      getServerDatabase(),
+      actor,
+      PENCATAT_MUTASI_INVENTARIS_SQL,
+      parsed.data.idMutasi,
+    );
     return noStoreJson(
       await cancelMutation(
         getServerDatabase(),

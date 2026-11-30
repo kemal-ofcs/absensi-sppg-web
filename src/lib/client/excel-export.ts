@@ -290,17 +290,38 @@ export async function exportToExcel(
   );
 }
 
+/**
+ * Sel CSV yang diawali `=`, `@`, tab, CR, atau `+`/`-` yang bukan angka biasa
+ * dijalankan Excel sebagai formula (`=HYPERLINK(...)`, DDE). Awalan `'`
+ * membuatnya teks (T-44). `-` tunggal dan angka bertanda dibiarkan.
+ * `.xlsx` tidak perlu ini: teksnya ditulis sebagai `inlineStr`.
+ */
+export function netralkanFormula(teks: string): string {
+  if (/^[=@\t\r]/.test(teks)) return `'${teks}`;
+  if (
+    /^[+-]/.test(teks) &&
+    teks.length > 1 &&
+    !/^[+-]\d+([.,]\d+)?$/.test(teks)
+  ) {
+    return `'${teks}`;
+  }
+  return teks;
+}
+
+const selCsv = (teks: string) =>
+  `"${netralkanFormula(teks).replace(/"/g, '""')}"`;
+
 export async function exportToCsv(
   filename: string,
   headers: string[],
   rows: (string | number | boolean | null | undefined)[][],
 ): Promise<DownloadResult> {
-  let csvText = `${headers.map((h) => `"${String(h).replace(/"/g, '""')}"`).join(",")}\n`;
+  let csvText = `${headers.map((h) => selCsv(String(h))).join(",")}\n`;
   for (const row of rows) {
     const formatted = row.map((val) => {
       if (val === null || val === undefined) return '""';
       if (typeof val === "number") return String(val);
-      return `"${String(val).replace(/"/g, '""')}"`;
+      return selCsv(String(val));
     });
     csvText += `${formatted.join(",")}\n`;
   }

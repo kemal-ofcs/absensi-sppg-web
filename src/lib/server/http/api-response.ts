@@ -60,12 +60,55 @@ export function toApiErrorResponse(error: unknown) {
       409,
     );
   }
+  // Galat mentah dari SQLite/libSQL membocorkan nama tabel dan kolom ke klien
+  // ("no such table: hr_profil"). Pesan domain berbahasa Indonesia tetap
+  // diteruskan; hanya bentuk galat database yang disamarkan.
+  if (
+    /SQLITE_|SQLite error|LibsqlError|no such (table|column)|constraint failed/i.test(
+      message,
+    )
+  ) {
+    console.error("[api] galat database:", error);
+    return noStoreJson(
+      {
+        sukses: false,
+        pesan: "Operasi gagal karena kesalahan database. Hubungi admin.",
+      },
+      500,
+    );
+  }
+  // T-46: galat pemrograman dan galat sistem Node membawa nama properti,
+  // path berkas, atau alamat internal. Pesan domain dilempar sebagai `Error`
+  // biasa (atau turunannya) dan tetap diteruskan di bawah.
+  if (galatTakTerduga(error)) {
+    console.error("[api] galat tak terduga:", error);
+    return noStoreJson(
+      {
+        sukses: false,
+        pesan: "Operasi gagal karena kesalahan sistem. Hubungi admin.",
+      },
+      500,
+    );
+  }
   const isConflict =
     message.includes("terakhir") ||
     message.includes("masih dipakai") ||
     message.includes("histori") ||
     message.includes("tidak dapat dihapus");
   return noStoreJson({ sukses: false, pesan: message }, isConflict ? 409 : 400);
+}
+
+function galatTakTerduga(error: unknown): boolean {
+  if (
+    error instanceof TypeError ||
+    error instanceof RangeError ||
+    error instanceof ReferenceError ||
+    error instanceof SyntaxError
+  ) {
+    return true;
+  }
+  const code = (error as { code?: unknown } | null)?.code;
+  return typeof code === "string" && /^E[A-Z_]+$/.test(code);
 }
 
 export function parsePositiveId(value: unknown, label: string) {

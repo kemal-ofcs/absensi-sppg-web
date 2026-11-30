@@ -7,6 +7,8 @@ import {
   mock,
   test,
 } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { type Client, createClient } from "@libsql/client";
 import { initDatabaseSchema } from "@/lib/db-schema";
 import { insertOperator } from "@/lib/operators/operator-admin";
@@ -20,6 +22,7 @@ const {
   disableTwoFactor,
   evaluateTwoFactorGate,
   getTwoFactorStatus,
+  TOTP_KLAIM_LANGKAH_SQL,
 } = await import("@/lib/server/auth/two-factor");
 
 let client: Client;
@@ -67,7 +70,7 @@ beforeEach(async () => {
     sql: `
       UPDATE master_operator
       SET totp_secret = NULL, totp_enabled = 0, totp_confirmed_at = NULL,
-          totp_recovery_codes = NULL
+          totp_recovery_codes = NULL, totp_last_step = NULL
       WHERE id = ?;
     `,
     args: [operatorId],
@@ -157,6 +160,33 @@ describe("gerbang 2FA saat login", () => {
         await currentCode(secret),
       ),
     ).toEqual({ outcome: "accepted" });
+  });
+
+  // Temuan T-26: satu kode yang sempat terlihat orang lain tidak bisa dipakai
+  // lagi selama jendelanya masih berlaku.
+  test("kode autentikator yang sama tidak bisa dipakai dua kali", async () => {
+    const { secret } = await enrolled();
+    const code = await currentCode(secret);
+    expect(await evaluateTwoFactorGate(client, operatorId, code)).toEqual({
+      outcome: "accepted",
+    });
+    expect(await evaluateTwoFactorGate(client, operatorId, code)).toEqual({
+      outcome: "code_invalid",
+    });
+  });
+
+  test("SQL klaim langkah dieja sama persis di Rust", () => {
+    let rust = "";
+    try {
+      rust = readFileSync(
+        join(import.meta.dir, "../../../../src-tauri/src/desktop/turso.rs"),
+        "utf8",
+      );
+    } catch {
+      // Salinan Mobile tidak membawa `turso.rs` desktop.
+      return;
+    }
+    expect(rust).toContain(`"${TOTP_KLAIM_LANGKAH_SQL}"`);
   });
 
   test("kode yang salah ditolak", async () => {

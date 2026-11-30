@@ -42,6 +42,8 @@ export interface ScanTerminalInput {
    */
   wajahModel?: string;
   wajahVektor?: string;
+  /** Android menandai fix GPS sebagai palsu (T-03); hanya diisi Mobile. Kosong = tidak diperiksa. */
+  lokasiPalsu?: boolean;
 }
 
 export interface ScanResult {

@@ -20,7 +20,7 @@ use super::{
 /// `CURRENT_SCHEMA_VERSION` di `web-desktop/src/lib/db-schema.ts` setiap kali
 /// migrasi baru ditambahkan, karena keduanya membaca tabel `schema_migration`
 /// yang sama di Turso.
-pub const CLIENT_SCHEMA_VERSION: i64 = 48;
+pub const CLIENT_SCHEMA_VERSION: i64 = 50;
 
 /// Hanya `cloud > client` yang berbahaya; `cloud <= client` adalah kondisi normal.
 fn is_client_schema_outdated(cloud_version: i64) -> bool {
@@ -1547,6 +1547,41 @@ const SNAPSHOT_TABLES: &[SnapshotTable] = &[
         delete_missing: false,
     },
 ];
+
+/// Tabel buku yang tidak pernah di-UPDATE atau DELETE oleh aplikasi mana pun:
+/// koreksi selalu lewat baris pembalik. Cloud memasang trigger penolak untuk
+/// setiap tabel di sini (`turso::trigger_append_only`, temuan T-04), jadi
+/// tabel yang masih disunting aplikasi TIDAK boleh masuk daftar ini.
+pub const APPEND_ONLY_TABLES: &[&str] = &[
+    "inventory_mutasi",
+    "inventory_penerimaan",
+    "keu_jurnal",
+    "keu_jurnal_baris",
+    "keu_pinjaman_mutasi",
+    "keu_cicilan_bayar",
+    "keu_cicilan_bayar_batal",
+    "drv_laporan",
+    "drv_laporan_muatan",
+    "drv_upah_bayar",
+    "drv_upah_bayar_baris",
+    "hr_kontrak",
+    "hr_pengajuan_keputusan",
+    "hr_cuti_penyesuaian",
+    "hr_reimburse_bayar",
+    "hr_reimburse_bayar_baris",
+    "hr_kinerja_keputusan",
+    "payroll_audit_logs",
+];
+
+/// Kolom identitas dan kolom snapshot satu tabel, untuk trigger cloud.
+pub(crate) fn snapshot_definition(
+    table: &str,
+) -> Option<(&'static str, &'static [&'static str])> {
+    SNAPSHOT_TABLES
+        .iter()
+        .find(|definition| definition.table == table)
+        .map(|definition| (definition.entity_column, definition.columns))
+}
 
 const CANONICAL_SYNC_ROUTES: &[(&str, &str)] = &[
     ("accounting-account", "save"),
@@ -3434,6 +3469,17 @@ pub async fn synchronize(state: &DesktopState) -> Result<DesktopSyncStatus, Comm
     // di perangkatnya. Sisi web sudah memeriksa `rbac_revision` pada setiap
     // request; perangkat memeriksanya sekali per siklus sinkronisasi.
     enforce_rbac_revision(state).await;
+    // Laporan perangkat dan sakelar cabut (T-18), paling sering sekali per 5 menit.
+    super::perangkat::tegakkan(state).await;
+    // Jam acuan scanner dari jam database (T-02). Hanya bila tarikan berhasil:
+    // itulah bukti database terjangkau saat ini.
+    if pulled.is_ok() {
+        if let Ok(turso) = state.get_turso_client() {
+            if let Ok(jam) = turso.database_unix_seconds().await {
+                super::scanner::catat_jam_acuan(jam);
+            }
+        }
+    }
 
     match pulled {
         Ok(mut status) => {
@@ -3510,6 +3556,9 @@ async fn enforce_rbac_revision(state: &DesktopState) {
                     *guard = None;
                 }
             }
+            // Akun nonaktif juga kehilangan login offline-nya di perangkat
+            // ini (T-27); tanpa ini ia cukup memutus jaringan untuk masuk lagi.
+            let _ = super::secrets::lupakan_offline_operator(state, operator_id);
             storage::audit(
                 &state.data_dir,
                 Some(operator_id),

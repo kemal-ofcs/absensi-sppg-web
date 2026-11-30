@@ -90,7 +90,11 @@ export const TANDA_MANUAL = [
   "nominal_nol",
 ] as const;
 /** Tanda peringatan: barisnya tetap masuk berkas. */
-export const TANDA_PERINGATAN = ["nama_berbeda", "karyawan_keluar"] as const;
+export const TANDA_PERINGATAN = [
+  "nama_berbeda",
+  "karyawan_keluar",
+  "rekening_baru_diubah",
+] as const;
 export type TandaTransfer =
   | (typeof TANDA_MANUAL)[number]
   | (typeof TANDA_PERINGATAN)[number];
@@ -104,6 +108,7 @@ export const LABEL_TANDA_TRANSFER: Record<TandaTransfer, string> = {
   nominal_nol: "Gaji bersih 0",
   nama_berbeda: "Nama pemilik rekening berbeda",
   karyawan_keluar: "Karyawan sudah keluar",
+  rekening_baru_diubah: "Rekening diubah dalam 30 hari terakhir",
 };
 export const LABEL_ISIAN_TRANSFER: Record<IsianTransfer, string> = {
   nama_karyawan: "Nama karyawan",
@@ -148,9 +153,12 @@ export const SIMPAN_FORMAT_SQL =
 export const RUN_TRANSFER_SQL =
   "SELECT id, period_start, period_end, status, total_net_payout, total_employees FROM payroll_runs WHERE id = ?1;";
 
-/** Rekening dibaca saat mengunduh, tidak dibekukan di run (§27.9). */
+/**
+ * Rekening dibaca saat mengunduh, tidak dibekukan di run (§27.9).
+ * `rekening_baru_diubah`: rekening berbeda di `jejak_mutasi` 30 hari terakhir.
+ */
 export const BARIS_TRANSFER_SQL =
-  "SELECT i.id AS id_item, i.id_karyawan, i.nama_karyawan, m.kode_karyawan, i.net_salary, m.id_keluar, p.bank, p.no_rekening, p.nama_rekening FROM payroll_items i LEFT JOIN master_data m ON m.id_unik = i.id_karyawan LEFT JOIN hr_profil p ON p.id_karyawan = i.id_karyawan WHERE i.payroll_run_id = ?1 ORDER BY i.nama_karyawan, i.id;";
+  "SELECT i.id AS id_item, i.id_karyawan, i.nama_karyawan, m.kode_karyawan, i.net_salary, m.id_keluar, p.bank, p.no_rekening, p.nama_rekening, (SELECT COUNT(*) > 0 FROM jejak_mutasi j WHERE j.table_name = 'hr_profil' AND j.entity_key = i.id_karyawan AND j.dicatat_pada >= datetime('now', '-30 days') AND (json_extract(j.nilai_lama, '$.no_rekening') IS NOT p.no_rekening OR json_extract(j.nilai_lama, '$.bank') IS NOT p.bank OR json_extract(j.nilai_lama, '$.nama_rekening') IS NOT p.nama_rekening)) AS rekening_baru_diubah FROM payroll_items i LEFT JOIN master_data m ON m.id_unik = i.id_karyawan LEFT JOIN hr_profil p ON p.id_karyawan = i.id_karyawan WHERE i.payroll_run_id = ?1 ORDER BY i.nama_karyawan, i.id;";
 
 /** Jejak unduhan langsung di cloud (Q-156); status run tidak berubah. */
 export const CATAT_UNDUH_SQL =
@@ -544,6 +552,8 @@ export interface ItemTransfer {
   kode_karyawan: string | null;
   net_salary: number;
   id_keluar: string | null;
+  /** 1 bila rekening berubah dalam 30 hari terakhir (`BARIS_TRANSFER_SQL`). */
+  rekening_baru_diubah?: number;
   bank: string | null;
   no_rekening: string | null;
   nama_rekening: string | null;
@@ -661,6 +671,7 @@ export function susunTransfer(masukan: {
       tanda.push("nama_berbeda");
     }
     if (teksIsian(it.id_keluar)) tanda.push("karyawan_keluar");
+    if (it.rekening_baru_diubah === 1) tanda.push("rekening_baru_diubah");
     const r: BarisTransfer = {
       nomor_urut: masuk ? baris.length + 1 : null,
       id_karyawan: it.id_karyawan,

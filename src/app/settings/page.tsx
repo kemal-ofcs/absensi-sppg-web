@@ -9,6 +9,7 @@ import { LicenseCard } from "@/components/license/LicenseCard";
 import { MailSettingsCard } from "@/components/MailSettingsCard";
 import { NotifikasiTelegramCard } from "@/components/NotifikasiTelegramCard";
 import { PasswordRecoveryCard } from "@/components/PasswordRecoveryCard";
+import { PerangkatTerdaftarCard } from "@/components/PerangkatTerdaftarCard";
 import { TransferBankCard } from "@/components/TransferBankCard";
 import { TwoFactorCard } from "@/components/TwoFactorCard";
 import { BrandLogo } from "@/components/ui/BrandLogo";
@@ -2060,6 +2061,16 @@ export default function SettingsPage() {
           {isHydrated && user?.isSuperadmin && isDesktopRuntime() ? (
             <div hidden={activeTab !== "data"}>
               <DatabaseBackupCard provider={tursoProvider} />
+            </div>
+          ) : null}
+
+          {/* Mode Database Lokal tidak punya database bersama yang perlu
+          dijaga dari perangkat lain (T-18). */}
+          {isHydrated &&
+          user?.isSuperadmin &&
+          tursoProvider !== "local_file" ? (
+            <div hidden={activeTab !== "data"}>
+              <PerangkatTerdaftarCard />
             </div>
           ) : null}
 

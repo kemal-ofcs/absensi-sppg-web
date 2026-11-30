@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-desktop-rotate-employee-token"
+description = "Enables the desktop_rotate_employee_token command without any pre-configured scope."
+commands.allow = ["desktop_rotate_employee_token"]
+
+[[permission]]
+identifier = "deny-desktop-rotate-employee-token"
+description = "Denies the desktop_rotate_employee_token command without any pre-configured scope."
+commands.deny = ["desktop_rotate_employee_token"]

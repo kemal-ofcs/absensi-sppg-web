@@ -35,6 +35,8 @@ import {
   simpanPenyesuaian,
   tambahLampiran,
 } from "@/lib/services/hr-pengajuan";
+import { tolakBatalSendiri } from "@/lib/services/pemisahan-tugas";
+import { PENCATAT_BAYAR_REIMBURSE_SQL } from "@/lib/validations/pemisahan-tugas";
 
 export const runtime = "nodejs";
 
@@ -171,10 +173,21 @@ export async function POST(request: NextRequest) {
         return noStoreJson(
           await catatBayarReimburse(db, actor.username, draft),
         );
-      case "batal-bayar":
+      case "batal-bayar": {
+        // T-39: pembayaran tidak dibatalkan pencatatnya sendiri.
+        const idBayar = (draft as { id_bayar?: unknown }).id_bayar;
+        if (typeof idBayar === "string") {
+          await tolakBatalSendiri(
+            db,
+            actor,
+            PENCATAT_BAYAR_REIMBURSE_SQL,
+            idBayar,
+          );
+        }
         return noStoreJson(
           await batalBayarReimburse(db, actor.username, draft),
         );
+      }
     }
   } catch (error) {
     return toApiErrorResponse(error);

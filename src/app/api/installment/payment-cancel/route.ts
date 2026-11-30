@@ -12,6 +12,8 @@ import {
 } from "@/lib/server/http/api-response";
 import { assertSameOriginMutation } from "@/lib/server/http/request-security";
 import { batalBayarCicilan } from "@/lib/services/cicilan";
+import { tolakBatalSendiri } from "@/lib/services/pemisahan-tugas";
+import { PENCATAT_BAYAR_CICILAN_SQL } from "@/lib/validations/pemisahan-tugas";
 
 export const runtime = "nodejs";
 
@@ -34,6 +36,13 @@ export async function POST(request: NextRequest) {
         400,
       );
     }
+    // T-39: catatan tidak dibatalkan pencatatnya sendiri.
+    await tolakBatalSendiri(
+      getServerDatabase(),
+      actor,
+      PENCATAT_BAYAR_CICILAN_SQL,
+      parsed.data.idBayar,
+    );
     return noStoreJson(
       await batalBayarCicilan(
         getServerDatabase(),

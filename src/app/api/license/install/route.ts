@@ -11,7 +11,10 @@ import {
   readJsonBody,
   toApiErrorResponse,
 } from "@/lib/server/http/api-response";
-import { assertSameOriginMutation } from "@/lib/server/http/request-security";
+import {
+  aksesPublik,
+  assertSameOriginMutation,
+} from "@/lib/server/http/request-security";
 import {
   checkInstallableLicense,
   isLicenseEnforced,
@@ -38,6 +41,9 @@ const bodySchema = z
  *   tidak ada yang mengunci dirinya keluar.
  */
 export async function POST(request: NextRequest) {
+  aksesPublik(
+    "aktivasi sebelum ada yang bisa login; mengganti lisensi aktif menuntut Superadmin",
+  );
   try {
     assertSameOriginMutation(request);
     if (!isLicenseEnforced()) {

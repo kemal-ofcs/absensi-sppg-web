@@ -271,6 +271,7 @@ export async function berkasTransfer(
     kode_karyawan: teksAtauNull(r.kode_karyawan),
     net_salary: Number(r.net_salary),
     id_keluar: teksAtauNull(r.id_keluar),
+    rekening_baru_diubah: Number(r.rekening_baru_diubah ?? 0),
     bank: teksAtauNull(r.bank),
     no_rekening: teksAtauNull(r.no_rekening),
     nama_rekening: teksAtauNull(r.nama_rekening),

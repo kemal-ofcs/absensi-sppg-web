@@ -11,7 +11,9 @@ import {
   toApiErrorResponse,
 } from "@/lib/server/http/api-response";
 import { assertSameOriginMutation } from "@/lib/server/http/request-security";
+import { karyawanAktor } from "@/lib/services/hr-pengajuan";
 import { decideLoan } from "@/lib/services/loan";
+import { pemutusKasbonDitolak } from "@/lib/validations/loan";
 
 export const runtime = "nodejs";
 
@@ -35,6 +37,22 @@ export async function POST(request: NextRequest) {
         400,
       );
     }
+    const pinjaman = await getServerDatabase().execute({
+      sql: "SELECT diajukan_oleh, id_karyawan FROM keu_pinjaman WHERE id_pinjaman = ?;",
+      args: [parsed.data.idPinjaman],
+    });
+    const baris = pinjaman.rows[0];
+    const ditolak = baris
+      ? pemutusKasbonDitolak({
+          aksi: parsed.data.aksi,
+          pemutus: actor.username,
+          pemutusIdKaryawan: await karyawanAktor(getServerDatabase(), actor),
+          superadmin: actor.isSuperadmin,
+          diajukanOleh: String(baris.diajukan_oleh ?? ""),
+          idKaryawanPinjaman: String(baris.id_karyawan ?? ""),
+        })
+      : null;
+    if (ditolak) return noStoreJson({ sukses: false, pesan: ditolak }, 403);
     return noStoreJson(
       await decideLoan(
         getServerDatabase(),

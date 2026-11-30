@@ -389,6 +389,14 @@ export const PROMOTION_PLAN: readonly PromotionTable[] = [
   { table: "app_bank", uniqueColumns: [], dependsOn: [] },
   { table: "app_bank_rekening", uniqueColumns: [], dependsOn: ["app_bank"] },
   { table: "app_bank_format", uniqueColumns: [], dependsOn: ["app_bank"] },
+  // Jejak sebelum promosi ikut pindah (T-21). `entity_key` operator/role tetap
+  // menunjuk id lama bila id itu dipetakan ulang.
+  {
+    table: "jejak_mutasi",
+    autoIncrementPk: "id",
+    uniqueColumns: [],
+    dependsOn: [],
+  },
 ];
 
 /**
@@ -409,6 +417,9 @@ export const PROMOTION_EXCLUDED_TABLES: readonly string[] = [
   "sync_operation_receipt",
   "sync_pulse",
   "role_permission_audit",
+  // Mode Database Lokal tidak melapor perangkat (`perangkat::tegakkan`), dan
+  // pencabutan di server lama tidak berlaku untuk server tujuan.
+  "perangkat_terdaftar",
 ];
 
 export interface UniqueCollision {

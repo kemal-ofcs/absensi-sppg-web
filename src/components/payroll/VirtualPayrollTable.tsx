@@ -390,7 +390,8 @@ export function VirtualPayrollTable({
                   {IDR.format(selectedRow.est_basic_salary)}
                 </span>
               </div>
-              {selectedRow.salary_type === "FLAT_DAILY" ? null : selectedRow.est_workday_overtime_salary !==
+              {selectedRow.salary_type ===
+              "FLAT_DAILY" ? null : selectedRow.est_workday_overtime_salary !==
                   undefined || selectedRow.est_holiday_salary !== undefined ? (
                 <>
                   <div className="flex justify-between py-1 border-b border-white/5">

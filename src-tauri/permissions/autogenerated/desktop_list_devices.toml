@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-desktop-list-devices"
+description = "Enables the desktop_list_devices command without any pre-configured scope."
+commands.allow = ["desktop_list_devices"]
+
+[[permission]]
+identifier = "deny-desktop-list-devices"
+description = "Denies the desktop_list_devices command without any pre-configured scope."
+commands.deny = ["desktop_list_devices"]

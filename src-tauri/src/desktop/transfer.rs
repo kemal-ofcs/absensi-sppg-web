@@ -91,7 +91,7 @@ pub const SIMPAN_REKENING_SQL: &str = "INSERT INTO app_bank_rekening (id_rekenin
 pub const SIMPAN_FORMAT_SQL: &str = "INSERT INTO app_bank_format (id_format, nama, id_bank, jenis, pemisah, pakai_judul, kutip, desimal, cakupan, kolom, maks_berita, is_aktif, diubah_oleh) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13) ON CONFLICT(id_format) DO UPDATE SET nama = excluded.nama, id_bank = excluded.id_bank, jenis = excluded.jenis, pemisah = excluded.pemisah, pakai_judul = excluded.pakai_judul, kutip = excluded.kutip, desimal = excluded.desimal, cakupan = excluded.cakupan, kolom = excluded.kolom, maks_berita = excluded.maks_berita, is_aktif = excluded.is_aktif, diubah_oleh = excluded.diubah_oleh, updated_at = datetime('now');";
 pub const RUN_TRANSFER_SQL: &str = "SELECT id, period_start, period_end, status, total_net_payout, total_employees FROM payroll_runs WHERE id = ?1;";
 /// Rekening dibaca saat mengunduh, tidak dibekukan di run (§27.9).
-pub const BARIS_TRANSFER_SQL: &str = "SELECT i.id AS id_item, i.id_karyawan, i.nama_karyawan, m.kode_karyawan, i.net_salary, m.id_keluar, p.bank, p.no_rekening, p.nama_rekening FROM payroll_items i LEFT JOIN master_data m ON m.id_unik = i.id_karyawan LEFT JOIN hr_profil p ON p.id_karyawan = i.id_karyawan WHERE i.payroll_run_id = ?1 ORDER BY i.nama_karyawan, i.id;";
+pub const BARIS_TRANSFER_SQL: &str = "SELECT i.id AS id_item, i.id_karyawan, i.nama_karyawan, m.kode_karyawan, i.net_salary, m.id_keluar, p.bank, p.no_rekening, p.nama_rekening, (SELECT COUNT(*) > 0 FROM jejak_mutasi j WHERE j.table_name = 'hr_profil' AND j.entity_key = i.id_karyawan AND j.dicatat_pada >= datetime('now', '-30 days') AND (json_extract(j.nilai_lama, '$.no_rekening') IS NOT p.no_rekening OR json_extract(j.nilai_lama, '$.bank') IS NOT p.bank OR json_extract(j.nilai_lama, '$.nama_rekening') IS NOT p.nama_rekening)) AS rekening_baru_diubah FROM payroll_items i LEFT JOIN master_data m ON m.id_unik = i.id_karyawan LEFT JOIN hr_profil p ON p.id_karyawan = i.id_karyawan WHERE i.payroll_run_id = ?1 ORDER BY i.nama_karyawan, i.id;";
 /// Jejak unduhan langsung di cloud (Q-156); status run tidak berubah.
 pub const CATAT_UNDUH_SQL: &str = "INSERT INTO payroll_audit_logs (id, payroll_run_id, action, old_status, new_status, performed_by, notes) VALUES (?1, ?2, 'TRANSFER_EXPORT', ?3, ?3, ?4, ?5);";
 pub const RIWAYAT_UNDUH_SQL: &str = "SELECT id, performed_by, notes, created_at FROM payroll_audit_logs WHERE payroll_run_id = ?1 AND action = 'TRANSFER_EXPORT' ORDER BY created_at DESC, id DESC;";
@@ -431,6 +431,9 @@ pub struct ItemTransfer {
     pub net_salary: i64,
     #[serde(default)]
     pub id_keluar: Option<String>,
+    /// 1 bila rekening berubah dalam 30 hari terakhir (`BARIS_TRANSFER_SQL`).
+    #[serde(default)]
+    pub rekening_baru_diubah: i64,
     #[serde(default)]
     pub bank: Option<String>,
     #[serde(default)]
@@ -587,6 +590,9 @@ pub fn susun_transfer(masukan: &MasukanTransfer) -> SusunanTransfer {
         }
         if teks_ada(&it.id_keluar).is_some() {
             tanda.push("karyawan_keluar");
+        }
+        if it.rekening_baru_diubah == 1 {
+            tanda.push("rekening_baru_diubah");
         }
         let r = BarisTransfer {
             nomor_urut: masuk.then(|| baris.len() as i64 + 1),
@@ -1085,6 +1091,13 @@ mod tests {
                    ('run-draf', 'k-draf', '2026-10-01', '2026-10-31', 'DRAFT', 'hrd');",
             )
             .expect("data awal");
+            // Rekening Budi diganti lalu dikembalikan: isi berkas sama, tetapi
+            // `jejak_mutasi` mencatatnya sehingga barisnya ditandai.
+            conn.execute_batch(
+                "UPDATE hr_profil SET no_rekening = '9999999999' WHERE id_karyawan = 'K2';
+                 UPDATE hr_profil SET no_rekening = '2222222222' WHERE id_karyawan = 'K2';",
+            )
+            .expect("ganti rekening");
             for (i, (id, nama, net)) in [("K1", "Ana", 5_000_000_i64), ("K2", "Budi", 4_000_000), ("K3", "Citra", 3_000_000), ("K4", "Dedi", 2_000_000)]
                 .iter()
                 .enumerate()
@@ -1197,6 +1210,8 @@ mod tests {
             assert_eq!(nama("manual"), ["Citra"]);
             assert_eq!(nama("luar_cakupan"), ["Dedi"]);
             assert_eq!(s["luar_cakupan"][0]["tanda"], json!(["nama_berbeda", "karyawan_keluar"]));
+            assert_eq!(s["baris"][0]["tanda"], json!([]), "rekening Ana tidak berubah");
+            assert_eq!(s["baris"][1]["tanda"], json!(["rekening_baru_diubah"]));
             assert_eq!((s["ringkasan"]["total"].as_i64(), s["ringkasan"]["total_run"].as_i64()), (Some(9_000_000), Some(14_000_000)));
             assert_eq!(s["rekening_debet"], "8800112233");
             assert!(is_valid_date(s["tanggal_efektif"].as_str().unwrap()), "bawaan = tanggal WIB jam database");

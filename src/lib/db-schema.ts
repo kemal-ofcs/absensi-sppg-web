@@ -2,8 +2,8 @@ import type { Client } from "@libsql/client";
 import { BRANDING } from "@/lib/constants/branding";
 import { runDatabaseMigrations } from "./db-migrations";
 
-export const CURRENT_SCHEMA_VERSION = 48;
-export const REQUIRED_TABLE_COUNT = 107;
+export const CURRENT_SCHEMA_VERSION = 50;
+export const REQUIRED_TABLE_COUNT = 109;
 
 export async function isDatabaseSchemaReady(client: Client) {
   try {
@@ -42,7 +42,7 @@ export async function isDatabaseSchemaReady(client: Client) {
             'hr_kinerja_template', 'hr_kinerja_aspek', 'hr_kinerja_jabatan', 'hr_kinerja_penilaian', 'hr_kinerja_nilai', 'hr_kinerja_keputusan',
             'hr_lowongan', 'hr_pelamar', 'hr_pelamar_tahap', 'hr_pelamar_berkas', 'hr_pelatihan', 'hr_pelatihan_peserta',
             'hr_pelatihan_anggaran', 'hr_pelatihan_rencana',
-            'app_bank', 'app_bank_rekening', 'app_bank_format'
+            'app_bank', 'app_bank_rekening', 'app_bank_format', 'jejak_mutasi', 'perangkat_terdaftar'
           )
         ) AS table_count;
     `);
@@ -269,6 +269,24 @@ export async function initDatabaseSchema(client: Client) {
         status TEXT NOT NULL
       );
     `);
+
+    // 10b. jejak_mutasi (temuan T-21): nilai lama setiap UPDATE/DELETE pada
+    // tabel bernilai tinggi. Diisi trigger yang dipasang Rust
+    // (`ensure_sync_pulse`, `TABEL_JEJAK_MUTASI`), tidak pernah oleh aplikasi;
+    // tabelnya dibuat di sini juga supaya kedua jalur provisioning sama.
+    await client.execute(`
+      CREATE TABLE IF NOT EXISTS jejak_mutasi (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        table_name TEXT NOT NULL,
+        entity_key TEXT NOT NULL,
+        aksi TEXT NOT NULL,
+        nilai_lama TEXT NOT NULL,
+        dicatat_pada TEXT NOT NULL
+      );
+    `);
+    await client.execute(
+      "CREATE INDEX IF NOT EXISTS idx_jejak_mutasi_baris ON jejak_mutasi(table_name, entity_key);",
+    );
 
     // 11. tbl_hari_libur
     await client.execute(`

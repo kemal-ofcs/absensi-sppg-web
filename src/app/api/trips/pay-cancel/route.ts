@@ -12,7 +12,9 @@ import {
 } from "@/lib/server/http/api-response";
 import { assertSameOriginMutation } from "@/lib/server/http/request-security";
 import { batalBayarUpah } from "@/lib/services/driver";
+import { tolakBatalSendiri } from "@/lib/services/pemisahan-tugas";
 import { batalBayarDraftSchema } from "@/lib/validations/driver";
+import { PENCATAT_BAYAR_UPAH_SQL } from "@/lib/validations/pemisahan-tugas";
 
 export const runtime = "nodejs";
 
@@ -30,6 +32,13 @@ export async function POST(request: NextRequest) {
         400,
       );
     }
+    // T-39: catatan tidak dibatalkan pencatatnya sendiri.
+    await tolakBatalSendiri(
+      getServerDatabase(),
+      actor,
+      PENCATAT_BAYAR_UPAH_SQL,
+      parsed.data.draft.id_bayar ?? "",
+    );
     return noStoreJson(
       await batalBayarUpah(
         getServerDatabase(),

@@ -25,6 +25,7 @@ import {
   readBoundedJsonBody,
 } from "@/lib/server/http/json-body";
 import {
+  aksesPublik,
   getClientAddress,
   isSameOriginMutation,
 } from "@/lib/server/http/request-security";
@@ -46,6 +47,7 @@ function errorResponse(message: string, status: number) {
 }
 
 export async function POST(request: NextRequest) {
+  aksesPublik("login");
   try {
     if (!isSameOriginMutation(request)) {
       return errorResponse("Origin permintaan tidak diizinkan.", 403);

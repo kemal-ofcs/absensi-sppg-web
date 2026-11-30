@@ -13,6 +13,17 @@ export function assertSameOriginMutation(request: Request) {
   }
 }
 
+/**
+ * Penanda handler yang sengaja bisa dipanggil tanpa sesi (login, provisioning,
+ * lupa password, lisensi, nama/branding di layar login). Padanan Rust
+ * `akses_publik`.
+ *
+ * Tidak memeriksa apa pun. Gunanya membuat keputusan "tanpa sesi" tertulis di
+ * badan handler beserta alasannya, sehingga `audit:route-auth` bisa
+ * membedakannya dari handler yang lupa dijaga.
+ */
+export function aksesPublik(_alasan: string): void {}
+
 export function acceptsJson(request: Request) {
   return request.headers
     .get("content-type")

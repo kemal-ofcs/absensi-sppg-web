@@ -7,10 +7,19 @@ import {
   buildOtpAuthUri,
   generateRecoveryCodes,
   generateTotpSecret,
+  matchTotpStep,
   normalizeRecoveryCode,
   TOTP_WINDOW_ONLINE,
   verifyTotp,
 } from "@/lib/security/totp";
+
+/**
+ * Klaim langkah TOTP saat login: berhasil (1 baris) hanya bila langkahnya
+ * lebih baru dari yang terakhir dipakai, sehingga satu kode tidak bisa dipakai
+ * dua kali (temuan T-26). Dieja kembar di `turso.rs`; tes memeriksanya harfiah.
+ */
+export const TOTP_KLAIM_LANGKAH_SQL =
+  "UPDATE master_operator SET totp_last_step = ? WHERE id = ? AND COALESCE(totp_last_step, -1) < ?;";
 
 /**
  * Verifikasi dua langkah berbasis TOTP.
@@ -266,7 +275,14 @@ async function consumeTotpOrRecovery(
   code: string,
 ) {
   const now = await databaseUnixSeconds(client);
-  if (await verifyTotp(row.secret, code, now, TOTP_WINDOW_ONLINE)) return true;
+  const step = await matchTotpStep(row.secret, code, now, TOTP_WINDOW_ONLINE);
+  if (step !== null) {
+    const klaim = await client.execute({
+      sql: TOTP_KLAIM_LANGKAH_SQL,
+      args: [step, operatorId, step],
+    });
+    return klaim.rowsAffected === 1;
+  }
 
   const normalized = normalizeRecoveryCode(code);
   if (normalized.length < 6) return false;

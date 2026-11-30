@@ -1,15 +1,54 @@
 import type { Client } from "@libsql/client";
 import { hashSessionToken } from "@/lib/auth/session-token";
 
-const MAX_FAILURES = 5;
-const WINDOW_MS = 5 * 60 * 1_000;
-const BLOCK_MS = 2 * 60 * 1_000;
+interface Batas {
+  maks: number;
+  jendelaMs: number;
+  blokirMs: number;
+}
+
+const MENIT = 60 * 1_000;
+
+/** Satu akun dari satu alamat: tebakan beruntun dari satu tempat. */
+const BATAS_IDENTITAS: Batas = {
+  maks: 5,
+  jendelaMs: 5 * MENIT,
+  blokirMs: 2 * MENIT,
+};
+/**
+ * Satu alamat ke akun mana pun. Hanya kegagalan yang menumpuk: login sukses
+ * mengembalikan satu jatah, tidak menghapus semuanya (temuan T-25). Lebih
+ * longgar dari batas identitas karena satu WiFi kantor berbagi satu alamat.
+ */
+const BATAS_IP: Batas = { maks: 10, jendelaMs: 5 * MENIT, blokirMs: 2 * MENIT };
+/**
+ * Satu akun dari alamat mana pun: tebakan yang disebar ke banyak alamat
+ * (temuan T-25). Konsekuensinya, orang luar bisa memicu blokir 15 menit untuk
+ * akun tertentu; itu harga yang diterima pemilik.
+ */
+const BATAS_AKUN: Batas = {
+  maks: 20,
+  jendelaMs: 15 * MENIT,
+  blokirMs: 15 * MENIT,
+};
 
 async function createRateKeys(clientAddress: string, identifier: string) {
-  return Promise.all([
+  const akun = identifier.toLowerCase();
+  const [ip, identitas, lintasIp] = await Promise.all([
     hashSessionToken(`ip:${clientAddress}`),
-    hashSessionToken(`identity:${clientAddress}:${identifier.toLowerCase()}`),
+    hashSessionToken(`identity:${clientAddress}:${akun}`),
+    hashSessionToken(`account:${akun}`),
   ]);
+  return { ip, identitas, lintasIp };
+}
+
+async function rateKeys(clientAddress: string, identifier: string) {
+  const keys = await createRateKeys(clientAddress, identifier);
+  return [
+    { key: keys.ip, batas: BATAS_IP },
+    { key: keys.identitas, batas: BATAS_IDENTITAS },
+    { key: keys.lintasIp, batas: BATAS_AKUN },
+  ];
 }
 
 export async function checkLoginRateLimit(
@@ -18,7 +57,9 @@ export async function checkLoginRateLimit(
   identifier: string,
   now = new Date(),
 ) {
-  const keys = await createRateKeys(clientAddress, identifier);
+  const keys = (await rateKeys(clientAddress, identifier)).map(
+    ({ key }) => key,
+  );
   const placeholders = keys.map(() => "?").join(", ");
   const result = await client.execute({
     sql: `
@@ -56,13 +97,16 @@ export async function consumeLoginAttempt(
   identifier: string,
   now = new Date(),
 ) {
-  const keys = await createRateKeys(clientAddress, identifier);
+  const keys = await rateKeys(clientAddress, identifier);
   const nowIso = now.toISOString();
-  const cutoffIso = new Date(now.getTime() - WINDOW_MS).toISOString();
-  const blockedUntil = new Date(now.getTime() + BLOCK_MS).toISOString();
   const results = await client.batch(
-    keys.map((key) => ({
-      sql: `
+    keys.map(({ key, batas }) => {
+      const cutoffIso = new Date(now.getTime() - batas.jendelaMs).toISOString();
+      const blockedUntil = new Date(
+        now.getTime() + batas.blokirMs,
+      ).toISOString();
+      return {
+        sql: `
         INSERT INTO auth_login_rate_limit (
           rate_key, attempt_count, window_started_at, blocked_until, updated_at
         ) VALUES (?, 1, ?, NULL, ?)
@@ -84,26 +128,29 @@ export async function consumeLoginAttempt(
           updated_at = ?
         RETURNING attempt_count, blocked_until;
       `,
-      args: [
-        key,
-        nowIso,
-        nowIso,
-        nowIso,
-        cutoffIso,
-        nowIso,
-        cutoffIso,
-        nowIso,
-        nowIso,
-        cutoffIso,
-        MAX_FAILURES,
-        blockedUntil,
-        nowIso,
-      ],
-    })),
+        args: [
+          key,
+          nowIso,
+          nowIso,
+          nowIso,
+          cutoffIso,
+          nowIso,
+          cutoffIso,
+          nowIso,
+          nowIso,
+          cutoffIso,
+          batas.maks,
+          blockedUntil,
+          nowIso,
+        ],
+      };
+    }),
     "write",
   );
   const denied = results.some(
-    (result) => Number(result.rows[0]?.attempt_count ?? 0) > MAX_FAILURES,
+    (result, index) =>
+      Number(result.rows[0]?.attempt_count ?? 0) >
+      (keys[index]?.batas.maks ?? 0),
   );
   if (!denied) {
     return { allowed: true as const, retryAfterSeconds: 0 };
@@ -122,14 +169,29 @@ export async function consumeLoginAttempt(
   };
 }
 
+/**
+ * Dipanggil setelah percobaan berhasil. Penghitung akun dihapus; penghitung
+ * alamat hanya dikembalikan satu jatah (percobaan yang baru saja direservasi),
+ * supaya login sukses tidak menghapus jejak tebakan gagal ke akun lain dari
+ * alamat yang sama (temuan T-25).
+ */
 export async function clearLoginFailures(
   client: Client,
   clientAddress: string,
   identifier: string,
 ) {
   const keys = await createRateKeys(clientAddress, identifier);
-  await client.execute({
-    sql: `DELETE FROM auth_login_rate_limit WHERE rate_key IN (?, ?);`,
-    args: keys,
-  });
+  await client.batch(
+    [
+      {
+        sql: "DELETE FROM auth_login_rate_limit WHERE rate_key IN (?, ?);",
+        args: [keys.identitas, keys.lintasIp],
+      },
+      {
+        sql: "UPDATE auth_login_rate_limit SET attempt_count = MAX(attempt_count - 1, 0) WHERE rate_key = ?;",
+        args: [keys.ip],
+      },
+    ],
+    "write",
+  );
 }

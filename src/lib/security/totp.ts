@@ -133,15 +133,32 @@ export async function verifyTotp(
   unixSeconds: number,
   window: number = TOTP_WINDOW_ONLINE,
 ) {
+  return (
+    (await matchTotpStep(secretBase32, code, unixSeconds, window)) !== null
+  );
+}
+
+/**
+ * Langkah (counter) TOTP yang cocok dengan `code`, atau `null`. Seluruh jendela
+ * tetap diperiksa supaya lama prosesnya tidak bergantung pada langkah mana yang
+ * cocok. Dipakai login untuk menolak kode yang sudah dipakai (temuan T-26).
+ * Cermin `match_totp_step` di `turso.rs`.
+ */
+export async function matchTotpStep(
+  secretBase32: string,
+  code: string,
+  unixSeconds: number,
+  window: number = TOTP_WINDOW_ONLINE,
+): Promise<number | null> {
   const clean = code.replace(/\D/g, "");
-  if (clean.length !== TOTP_DIGITS) return false;
+  if (clean.length !== TOTP_DIGITS) return null;
   const center = totpCounter(unixSeconds);
-  let matched = false;
+  let matched: number | null = null;
   for (let offset = -window; offset <= window; offset += 1) {
     const counter = center + offset;
     if (counter < 0) continue;
     const expected = await generateHotp(secretBase32, counter);
-    if (constantTimeEquals(expected, clean)) matched = true;
+    if (constantTimeEquals(expected, clean)) matched = counter;
   }
   return matched;
 }

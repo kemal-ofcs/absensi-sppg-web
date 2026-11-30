@@ -654,3 +654,26 @@ export async function generateTokenMassal() {
 
   return { sukses: true, total_generated: updatedCount };
 }
+
+/**
+ * Ganti token kartu satu personil (kartu hilang atau terfoto, T-08/T-16).
+ * Padanan `rotate_employee_token` di `operational.rs`.
+ */
+export async function gantiTokenKartu(idUnik: string) {
+  await ensureDbInitialized();
+  const id = idUnik.trim();
+  const ada = await db.execute({
+    sql: "SELECT 1 FROM master_data WHERE id_unik = ? LIMIT 1;",
+    args: [id],
+  });
+  if (!id || ada.rows.length === 0) {
+    throw new Error("Personil tidak ditemukan.");
+  }
+  const token = generateRandomToken(10);
+  const qrCode = `${id}|${token}`;
+  await db.execute({
+    sql: "UPDATE master_data SET token_absensi = ?, qr_code = ?, status_qr = 'Generated' WHERE id_unik = ?;",
+    args: [token, qrCode, id],
+  });
+  return { sukses: true as const, id_unik: id, qr_code: qrCode };
+}

@@ -13,6 +13,7 @@ import {
 import { assertSameOriginMutation } from "@/lib/server/http/request-security";
 import { recordOperationalChange } from "@/lib/server/operational/change-log";
 import {
+  gantiTokenKartu,
   generateTokenMassal,
   importKaryawanMassal,
   type KaryawanInput,
@@ -145,6 +146,20 @@ export async function PUT(request: NextRequest) {
         entityKey: "*",
         operation: "generate-tokens",
         payload: result,
+        actorOperatorId: actor.id,
+      });
+      return noStoreJson({ ...result, revision });
+    }
+    if (body.action === "rotate-token") {
+      const idUnik = typeof body.idUnik === "string" ? body.idUnik.trim() : "";
+      if (!idUnik) throw new ApiRequestError("ID karyawan tidak valid.", 400);
+      const result = await gantiTokenKartu(idUnik);
+      // Token baru tidak ikut ditulis ke log perubahan.
+      const revision = await recordOperationalChange(getServerDatabase(), {
+        domain: "employee",
+        entityKey: idUnik,
+        operation: "rotate-token",
+        payload: { id_unik: idUnik },
         actorOperatorId: actor.id,
       });
       return noStoreJson({ ...result, revision });

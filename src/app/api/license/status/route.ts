@@ -9,7 +9,10 @@ import {
   noStoreJson,
   toApiErrorResponse,
 } from "@/lib/server/http/api-response";
-import { assertSameOriginMutation } from "@/lib/server/http/request-security";
+import {
+  aksesPublik,
+  assertSameOriginMutation,
+} from "@/lib/server/http/request-security";
 import {
   isLicenseEnforced,
   resolveWebLicense,
@@ -35,6 +38,7 @@ export const runtime = "nodejs";
  *    pemegangnya dan sampai kapan berlakunya.
  */
 export async function POST(request: NextRequest) {
+  aksesPublik("layar aktivasi lisensi tampil sebelum login");
   try {
     assertSameOriginMutation(request);
     if (!isLicenseEnforced()) {
