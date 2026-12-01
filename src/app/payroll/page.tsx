@@ -19,6 +19,11 @@ import {
   type PayrollRecapRow,
 } from "@/lib/gateways/payroll";
 import { useHydrated } from "@/lib/hooks/useHydrated";
+import {
+  type DateRangePreset,
+  getDateRangeForPreset,
+  getOperationalToday,
+} from "@/lib/utils/date-presets";
 import { nadaStat } from "@/lib/utils/stat-card";
 import { tanggalTampil } from "@/lib/validations/tutup-buku";
 
@@ -28,21 +33,28 @@ const IDR = new Intl.NumberFormat("id-ID", {
   maximumFractionDigits: 0,
 });
 
+const PAYROLL_PRESET_MAP: Record<
+  "today" | "week" | "thisMonth" | "lastMonth" | "last30",
+  DateRangePreset
+> = {
+  today: "today",
+  week: "thisWeek",
+  thisMonth: "thisMonth",
+  lastMonth: "lastMonth",
+  last30: "last30Days",
+};
+
 export default function PayrollDashboardPage() {
   const isHydrated = useHydrated();
   const router = useRouter();
   const { user, isAuthenticated, isLoading: authLoading } = useAuth();
 
-  const now = new Date();
-  const firstDay = new Date(
-    now.getFullYear(),
-    now.getMonth(),
-    1,
-  ).toLocaleDateString("en-CA");
-  const today = now.toLocaleDateString("en-CA");
-
-  const [periodStart, setPeriodStart] = useState(firstDay);
-  const [periodEnd, setPeriodEnd] = useState(today);
+  const [periodStart, setPeriodStart] = useState(
+    () => getDateRangeForPreset("thisMonth", getOperationalToday()).start,
+  );
+  const [periodEnd, setPeriodEnd] = useState(
+    () => getDateRangeForPreset("thisMonth", getOperationalToday()).end,
+  );
   const [activePreset, setActivePreset] = useState<
     "today" | "week" | "thisMonth" | "lastMonth" | "last30" | "custom"
   >("thisMonth");
@@ -125,46 +137,12 @@ export default function PayrollDashboardPage() {
     preset: "today" | "week" | "thisMonth" | "lastMonth" | "last30",
   ) => {
     setActivePreset(preset);
-    const d = new Date();
-    const todayStr = d.toLocaleDateString("en-CA");
-
-    if (preset === "today") {
-      setPeriodStart(todayStr);
-      setPeriodEnd(todayStr);
-    } else if (preset === "week") {
-      const day = d.getDay();
-      const diff = d.getDate() - day + (day === 0 ? -6 : 1);
-      const monday = new Date(d.setDate(diff)).toLocaleDateString("en-CA");
-      setPeriodStart(monday);
-      setPeriodEnd(todayStr);
-    } else if (preset === "thisMonth") {
-      const first = new Date(
-        d.getFullYear(),
-        d.getMonth(),
-        1,
-      ).toLocaleDateString("en-CA");
-      setPeriodStart(first);
-      setPeriodEnd(todayStr);
-    } else if (preset === "lastMonth") {
-      const firstLastMonth = new Date(
-        d.getFullYear(),
-        d.getMonth() - 1,
-        1,
-      ).toLocaleDateString("en-CA");
-      const lastDayLastMonth = new Date(
-        d.getFullYear(),
-        d.getMonth(),
-        0,
-      ).toLocaleDateString("en-CA");
-      setPeriodStart(firstLastMonth);
-      setPeriodEnd(lastDayLastMonth);
-    } else if (preset === "last30") {
-      const thirtyDaysAgo = new Date(
-        Date.now() - 30 * 24 * 60 * 60 * 1000,
-      ).toLocaleDateString("en-CA");
-      setPeriodStart(thirtyDaysAgo);
-      setPeriodEnd(todayStr);
-    }
+    const range = getDateRangeForPreset(
+      PAYROLL_PRESET_MAP[preset],
+      getOperationalToday(),
+    );
+    setPeriodStart(range.start);
+    setPeriodEnd(range.end);
   };
 
   const totalTakeHome = data.reduce(
@@ -294,6 +272,7 @@ export default function PayrollDashboardPage() {
               <button
                 key={key}
                 type="button"
+                aria-pressed={activePreset === key}
                 onClick={() => setPresetRange(key)}
                 className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
                   activePreset === key

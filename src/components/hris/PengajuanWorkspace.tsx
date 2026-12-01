@@ -43,6 +43,7 @@ import {
 } from "@/lib/gateways/hr-pengajuan";
 import { SYNC_COMPLETED_EVENT, syncNow } from "@/lib/gateways/sync-status";
 import type { PermissionKey } from "@/lib/rbac/catalog";
+import { getOperationalToday } from "@/lib/utils/date-presets";
 import { formatRupiah } from "@/lib/validations/accounting";
 import {
   type AturanLembur,
@@ -199,8 +200,7 @@ export function PengajuanWorkspace() {
     if (!isi.id_karyawan || !jenisDipilih?.potong_jatah) return;
     ambilJatahCuti(isi.id_karyawan)
       .then((j) => {
-        const acuan =
-          isi.tanggal_mulai || new Date().toISOString().slice(0, 10);
+        const acuan = isi.tanggal_mulai || getOperationalToday();
         const p = j.periode.find(
           (x) => !x.sebelum_berhak && x.mulai <= acuan && x.selesai >= acuan,
         );
